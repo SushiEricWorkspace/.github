@@ -53,6 +53,17 @@ def pg_profile(system="Windows"):
 
 
 class PostgresqlContextTests(unittest.TestCase):
+    def test_secret_file_containment_does_not_grant_access_to_unicode_sibling(self):
+        for system, base in (("Windows", "C:/vault"), ("Darwin", "/vault")):
+            descriptor, settings = settings_fixture(system)
+            roots = [base + "/caf\u00e9", base + "/cafe\u0301"]
+            for root, sibling in (roots, roots[::-1]):
+                settings.update(secretRoot=root, secretFile=root + "/password")
+                self.assertEqual(settings, approval(descriptor, settings))
+                settings["secretFile"] = sibling + "/password"
+                with self.subTest(system=system, root=root), self.assertRaisesRegex(ContractError, "固定root外"):
+                    approval(descriptor, settings)
+
     def test_case_and_unicode_aliases_cannot_bypass_root_or_world_separation(self):
         for base, alias in (("/managed-fixture", "/MANAGED-FIXTURE"), ("/café", "/cafe\u0301")):
             for secret, data in ((alias + "/secrets", base), (alias, base + "/snapshots"), (alias, base)):

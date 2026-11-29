@@ -29,7 +29,7 @@ PGの`freeze --managed-profile PROFILE`はv2だけを`launch/managed-postgresql-
 
 M用の`approved_launch_inputs(root, context, observed, descriptor_raw, **approval)`は上記引数を受け、先に固定PG bundle/exact profileを検証する。artifact/runtime hash、descriptor原文hash、instance/generation/startNonce、generation root、postgresSettings slotを同じ承認へ結ぶ。読取scopeの成功をDB接続・start gateの許可へ読み替えない。
 
-分離判定はcontractsのNFC/casefold方針を共用し、大小文字・Unicode別表記も同じ領域として扱う。DTOの元文字列と承認hashは書き換えず、実体identity照合とは区別する。
+分離拒否はcontractsのNFC/casefold方針を共用し、大小文字・Unicode別表記も同じ領域として安全側に拒否する。一方、指定root内への読取許可とsecretRoot/secretFileの包含には、元のOS形式のパス制約を使う。正規化キーの一致を、別実体になり得る兄弟directoryへの許可に転用しない。DTOの元文字列と承認hashは書き換えず、実体identity照合とは区別する。
 
 Windowsは既存の相対handle読取と保護DACL検査を再利用し、rootからfileまで本人所有・単一有効ALLOW全アクセスを要求する。INHERIT_ONLY、reparse、hardlinkを拒否し、祖先handleを保持して書込み/renameを拒否する。macOSは祖先をno-followで開き、root以下を本人所有0700/0600・拡張ACLなしとする。読取完了後のyield前とscope終了時に、fileパス・全祖先と保持fdの実体を照合する。OS制約・読取エラーは継続せず伝播する。
 

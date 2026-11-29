@@ -109,7 +109,7 @@ def approve_settings(raw, expected_sha256, *, binding, connection, data_roots):
     for name in ("allocationRequestSha256", "capacityConfirmationSha256"):
         require(type(value[name]) is str and re.fullmatch(r"[0-9a-f]{64}", value[name]) is not None,
                 "割当・容量確認参照が不正です")
-    secret_root, secret_file = (path_identity(value[name]) for name in ("secretRoot", "secretFile"))
+    secret_root, secret_file = (absolute_path(value[name]) for name in ("secretRoot", "secretFile"))
     require(secret_file != secret_root and secret_file.is_relative_to(secret_root), "秘密slotが固定root外です")
     require_outside(secret_root, [*data_roots, value["binding"]["worldRoot"], value["shop"]["root"]])
     return deepcopy(value)

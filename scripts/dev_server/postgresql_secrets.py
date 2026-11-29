@@ -33,8 +33,7 @@ def private_file(root, path, *, data_roots):
     root, path = Path(root), Path(path)
     require(bool(data_roots), "保護対象のデータrootが必要です")
     require_outside(root, data_roots)
-    root_key, path_key = path_identity(root), path_identity(path)
-    require(path_key != root_key and path_key.is_relative_to(root_key), "秘密slotが固定root外です")
+    require(path != root and path.is_relative_to(root), "秘密slotが固定root外です")
     from .contracts import absolute_path
     absolute_path(str(path))
     if os.name == "nt":
@@ -48,7 +47,7 @@ def private_file(root, path, *, data_roots):
                 current /= name
                 handles.append(native.relative(handles[-1], name, directory=True))
                 native.metadata(handles[-1], directory=True)
-                if path_identity(current).is_relative_to(root_key):
+                if current.is_relative_to(root):
                     native.private(handles[-1])
                     private.append(handles[-1])
             handles.append(native.relative(handles[-1], path.name))
@@ -79,7 +78,7 @@ def private_file(root, path, *, data_roots):
                 handles.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=handles[-1]))
                 info = os.fstat(handles[-1])
                 parents.append((current, handles[-1], (info.st_dev, info.st_ino)))
-                if path_identity(current).is_relative_to(root_key):
+                if current.is_relative_to(root):
                     _mac_private(current, info, True)
             handles.append(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handles[-1]))
             before = os.fstat(handles[-1])
@@ -99,7 +98,7 @@ def private_file(root, path, *, data_roots):
                     info, held = os.stat(name, follow_symlinks=False), os.fstat(handle)
                     require((info.st_dev, info.st_ino) == identity == (held.st_dev, held.st_ino),
                             "秘密slotの親が変更されました")
-                    if path_identity(name).is_relative_to(root_key):
+                    if name.is_relative_to(root):
                         _mac_private(name, held, True)
             check_paths()
             yield raw

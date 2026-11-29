@@ -169,7 +169,7 @@ class PostgresqlSecretTests(unittest.TestCase):
                     yielded = False
                     def consume():
                         nonlocal yielded, changed
-                        with private_file("/FIXTURE/VAULT", paths[5], data_roots=["/data"]) as raw:
+                        with private_file("/fixture/vault", paths[5], data_roots=["/data"]) as raw:
                             yielded = True
                             self.assertEqual(b"p", raw)
                             self.assertEqual(set(paths.values()), set(path_stats))
@@ -185,6 +185,31 @@ class PostgresqlSecretTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows ACL/handleのnative試験")
 class WindowsPostgresqlSecretTests(unittest.TestCase):
+    def test_unicode_sibling_is_not_the_declared_root_and_same_root_still_reads(self):
+        from .windows_security import make_private
+        with tempfile.TemporaryDirectory(prefix="pg-root-boundary-") as temp:
+            base = Path(temp)
+            roots = [base / "caf\u00e9", base / "cafe\u0301"]
+            for root in roots:
+                root.mkdir()
+                make_private(root, directory=True)
+                for name in ("settings.json", "password", "passfile"):
+                    file = root / name
+                    file.write_bytes(b"fixture")
+                    make_private(file)
+            self.assertNotEqual((roots[0].stat().st_dev, roots[0].stat().st_ino),
+                                (roots[1].stat().st_dev, roots[1].stat().st_ino))
+            for root, sibling in (roots, roots[::-1]):
+                for name in ("settings.json", "password", "passfile"):
+                    with self.subTest(root=root.name, name=name):
+                        with private_file(root, root / name, data_roots=[base / "data"]) as raw:
+                            self.assertEqual(b"fixture", raw)
+                        with patch("dev_server.mod_control_transport._WindowsNative") as native:
+                            with self.assertRaisesRegex(ContractError, "固定root外"):
+                                with private_file(root, sibling / name, data_roots=[base / "data"]):
+                                    self.fail("別実体の兄弟directoryを受け付けました")
+                            native.assert_not_called()
+
     def test_inherit_only_ace_cannot_prove_private_access(self):
         import ctypes
         from . import windows_security as security
