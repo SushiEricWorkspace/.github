@@ -71,7 +71,8 @@ def verify_offline_controller(root):
 def offline_controller_command(root):
     """P専用。私設pipe/OwnedProcessと受付排他は呼出元の責務。本文を引数へ追加しない。"""
     from .runtime_bundle import verify_bundle
-    verify_bundle(root)
+    runtime = verify_bundle(root)
+    _require(runtime['schemaVersion'] != 3, 'PGで旧C/W helperは使用できません')
     value = verify_offline_controller(root)
     _require(value['platform'] == platform.system() and value['machine'] == platform.machine(),
              'controller作成OS/アーキテクチャが異なります')

@@ -8,18 +8,21 @@ from unittest.mock import patch
 
 from .build_inputs import canonical, digest, portable_lock, verify_sources
 from .contracts import ContractError
-from .release_inputs import capture_release_inputs, expected_files, portable_publication, release_original, selection, verify_libraries
+from .release_inputs import capture_release_inputs, expected_files, portable_publication, publication_inputs, release_original, selection, verify_libraries
 from .runtime_bundle import _files, verify_bundle
 from . import test_runtime_bundle
 
 
 class ReleaseInputTests(unittest.TestCase):
+    model_version = "0.3.0"
+    core_version = "0.1.1"
+
     def setUp(self):
         self.fixture = test_runtime_bundle.RuntimeBundleTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.root = self.fixture.root
-        self.selected = selection("0.3.0", "0.1.1")
+        self.selected = selection(self.model_version, self.core_version)
         self.lock = json.loads(self.fixture.lock.read_bytes())
         self.lock.update(sourceLockVersion=2, librarySelection=self.selected, publications=[], publicationEvidence=[])
         model = Path(self.fixture.recipe["artifacts"][0]["path"]).read_bytes()
@@ -29,13 +32,17 @@ class ReleaseInputTests(unittest.TestCase):
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr("README.md", b"guide")
             z.writestr("lib/model.jar", model)
-        for item in expected_files(self.selected):
+        expected = expected_files(self.selected)
+        if self.core_version == "0.2.0":
+            expected.append(dict(coordinate=self.selected["combatCoreCoordinate"], extension="module", classifier="",
+                                 filename="sushieric-combat-core-0.2.0.module"))
+        for item in expected:
             coordinate = item["coordinate"]
             if item["extension"] == "pom":
                 group, module, version = coordinate.split(":")
                 dependency = ""
                 if module == "sushieric-combat-core":
-                    dependency = "<dependencies><dependency><groupId>io.github.sushiericworkspace</groupId><artifactId>sushieric-datamodel</artifactId><version>0.3.0</version></dependency></dependencies>"
+                    dependency = f"<dependencies><dependency><groupId>io.github.sushiericworkspace</groupId><artifactId>sushieric-datamodel</artifactId><version>{self.model_version}</version></dependency></dependencies>"
                 data = (f'<project xmlns="http://maven.apache.org/POM/4.0.0"><groupId>{group}</groupId>'
                         f'<artifactId>{module}</artifactId><version>{version}</version>{dependency}</project>').encode()
             else:
@@ -43,11 +50,14 @@ class ReleaseInputTests(unittest.TestCase):
             path = self.root / "published" / item["filename"]
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(data)
-            self.lock["publications"].append({key: value for key, value in item.items() if key != "filename"} |
-                                             dict(path=str(path), sha256=digest(data)))
+            entry = {key: value for key, value in item.items() if key != "filename"} | dict(path=str(path), sha256=digest(data))
+            if item["extension"] == "module":
+                self.lock["postgresqlCoreModule"] = entry
+            else:
+                self.lock["publications"].append(entry)
         self.originals = {}
-        for repo, version, commit in (("SushiEricDataModel", "0.3.0", "a" * 40), ("SushiEricCombatCore", "0.1.1", "b" * 40)):
-            publications = [item for item in self.lock["publications"] if
+        for repo, version, commit in (("SushiEricDataModel", self.model_version, "a" * 40), ("SushiEricCombatCore", self.core_version, "b" * 40)):
+            publications = [item for item in publication_inputs(self.lock) if
                             (item["coordinate"] == self.selected["combatCoreCoordinate"]) == (repo == "SushiEricCombatCore")]
             destination = "https://maven.pkg.github.com/sushiericworkspace/" + repo
             record = dict(repository="SushiEricWorkspace/" + repo, version=version, commit=commit,
@@ -151,6 +161,17 @@ class ReleaseInputTests(unittest.TestCase):
     def test_escaped_secret_in_original_rejected(self):
         self.replace_evidence(lambda record: record.update(extra={"password": "dummy"}))
         with self.assertRaisesRegex(ContractError, "認証情報"):
+            verify_libraries(self.lock)
+
+    def test_publication_size_in_original_is_checked(self):
+        sizes = {Path(item["path"]).name: Path(item["path"]).stat().st_size for item in self.lock["publications"]}
+        def add_sizes(record):
+            for entry in record["artifacts"]:
+                entry["bytes"] = sizes[entry["file"]]
+        self.replace_evidence(add_sizes)
+        verify_libraries(self.lock)
+        self.replace_evidence(lambda record: record["artifacts"][0].update(bytes=0))
+        with self.assertRaisesRegex(ContractError, "サイズ"):
             verify_libraries(self.lock)
 
     def test_undefined_metadata_is_rejected_and_excluded_from_public_data(self):

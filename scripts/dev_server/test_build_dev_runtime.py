@@ -311,6 +311,20 @@ class BuildDevRuntimeTests(unittest.TestCase):
                 build_dev_runtime.main()
             export.assert_not_called()
 
+    def test_legacy_staged_freeze_still_requires_managed_profile(self):
+        self.main_fixture(stage="prepare")
+        argv = ["build-dev-runtime.py", "freeze", "--task-root", str(self.task), "--owner", "owner",
+                "--store", str(self.store), "--prepared-id", "a" * 32]
+        with patch.object(build_dev_runtime, "__file__", str(self.task / ".github/scripts/build-dev-runtime.py")), \
+                patch.object(sys, "argv", argv), \
+                patch.object(build_dev_runtime, "registered_task", return_value={".github": {}}), \
+                patch.object(build_dev_runtime, "verify_sources"), \
+                patch.object(build_dev_runtime.subprocess, "run") as export:
+            with self.assertRaisesRegex(ContractError, "--managed-profile"):
+                build_dev_runtime.main()
+            export.assert_not_called()
+        self.assertFalse((self.store / ".prepared" / ("a" * 32) / "consumed").exists())
+
     def test_freeze_exporter_failure_records_failed_and_preserves_exception(self):
         self.main_fixture(stage="prepare")
         from .test_managed_profile import fixture

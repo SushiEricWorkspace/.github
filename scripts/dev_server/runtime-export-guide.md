@@ -48,13 +48,22 @@ Core非依存の旧Modは開発runtimeの対象外です。
 captureは既存gh認証でRelease添付原本を取得し、入力とのbyte一致とタグの最終commitを照合します。
 対象は正式版DataModel/Host 0.3.0・CombatCore 0.1.1以降の監査可能な版です。
 DataModel 0.2.0・CombatCore 0.1.0、正式/開発の混在、原本欠落・hash違い・タグ不一致を拒否します。
-検証済み6成果物と原本をtaskのUUID別Maven配下へコピーし、source lock v2をModへ渡します。
+検証済み成果物（従来6件、PG版はCore moduleを含む7件）と原本をtaskのUUID別Maven配下へコピーし、source lock v2をModへ渡します。
 Mod側はPR #630の確定実装を使用し、正式版の選択propertyと`runtimeSourceLock`でdescribe/exportします。
 正式版のhelper実行では`--manager`・`--with-core`を併用しません。
 Managerを登録したtaskは正式版経路の対象外です。Coreソース登録・再発行は不要です。
 
 `prepare --release-input-lock PATH`で保存した入力は`freeze --prepared-id ID`へ引き継ぎます。
-freezeには既存手順どおり独立供給の`--managed-profile`が必要です。
+旧runtime v1/v2のfreezeには独立供給の`--managed-profile`が必要です。
+PG正式版の段階freezeは`--managed-profile`なしで実行し、旧managed候補を指定した場合は拒否します。
+PG入力では6件のpublicationsに加えて管理側の`postgresqlCoreModule`を指定します（[欄の契約](postgresql-bundle-guide.md)）。
+
+```text
+python3.12 -B scripts/build-dev-runtime.py prepare --task-root TASK_ROOT --owner OWNER --store STORE --release-input-lock PG_INPUT_LOCK
+python3.12 -B scripts/build-dev-runtime.py freeze --task-root TASK_ROOT --owner OWNER --store STORE --prepared-id BUILD_ID
+```
+
+このPG手順は固定bundleを出力するだけで、管理起動の承認・PG割当・startを実行しません。
 prepare後の原本・成果物・レシピ変更も拒否します。検証でトークンを表示・保存しないでください。
 
 ## Gradleとの境界
@@ -74,7 +83,7 @@ SushiEricDataModel/CoreのPOM/JAR、処理済みmain/gametestクラス・resourc
 解決されたLoom本体とplugin依存、Gradleのlib、JDK全体をコピーします。
 JDK等にリンク・特殊ファイルがある場合も自動でたどらず拒否します。
 
-`runtime.json`にはschemaVersion 2・dataModelCoordinateの完全座標・ツールの実バージョンとSHA-256を保存します。
+`runtime.json`にはschemaVersion 2（PG正式版は3）・dataModelCoordinateの完全座標・ツールの実バージョンとSHA-256を保存します。
 LoomがSNAPSHOT指定でも解決された実体を固定し、次回起動時にネットワークから解決し直しません。
 起動プロファイルはserver/GameTestを分け、GameTestクラスを通常serverのclasspathへ追加しません。
 サーバーで読まれないclientのassets設定は除外します。起動設定の外部パスは明示adapterでbundle/runへの相対参照へ変換し、未知の外部パスや環境変数は拒否します。
@@ -96,7 +105,8 @@ bundleの内部へ実行データを置けませんが、generation/runtimeの�
 新規freezeは全開発版の`recipeVersion: 2`/source lock v1、正式版の`recipeVersion: 3`/source lock v2を受け付け、`schemaVersion: 2`を出力します。
 正式版でもFabric/Loomの`development`は`true`です。
 DataModelのMod用JARとPOMは双方必須で、コンパイル前の`dependencyInputs`へSHA-256を記録します。
-正式版は6成果物と原本2件をすべてcompile前に固定し、recipeとsource lockの監査欄を照合します。
+正式版は全成果物と原本2件をすべてcompile前に固定し、recipeとsource lockの監査欄を照合します。
+PG版の識別と実行制限は[PG bundleガイド](postgresql-bundle-guide.md)を参照してください。
 bundle内の`inputs/source-lock.json`と`inputs/publications.json`へ由来を含めて保存し、bundle再検証で照合します。
 原本・成果物のbundle内パスは相対パスです。起動前の検証は固定byteだけで実行します。
 `sources`には`SushiEricDataModel`と`SushiEricServerMod`を含め、旧提供元名やキーを混在させません。
@@ -158,6 +168,8 @@ Windowsでの結果はmacOS 15の運用適合・停電耐久性の証明では�
 `proxy_command`はbundle内JDKと固定main/classpathだけを使います。未同梱の古いbundleは通常の検証・API/FS動作を維持しますが、新DB入口で代替helperを探索しません。1writer/1socket、本人登録、要求上限、UNKNOWNと終了証明は[writer契約](writer-guide.md#db専用writer)に従います。固定helperの生成・公開codec互換・自己所有loopback試験と、実Mod/DBへの結合は別の検証です。
 
 ## M/serverの明示候補
+
+この節は旧runtime v1/v2用です。PG版では上記の正式版手順を使い、候補を渡しません。
 
 `export-dev-runtime.py`の任意引数`--managed-profile PATH`には、既exact Profile v1の完全なUTF-8 JSONを指定します。
 encoding、完全environment、管理property等を含む明示入力で、部分設定からの補完や承認済みprofileの生成は行いません。

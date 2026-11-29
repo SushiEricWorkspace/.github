@@ -1,0 +1,67 @@
+# PostgreSQL固定bundleと第1スライス
+
+開発環境専用の.github#148を、1スライス=1 PRに分割する。各PRは`Refs #148`とし、全体の完成条件を単独では達成扱いにしない。優先度lowは既存障害の修正ではなく保存基盤の改善のため。
+
+正本は#148の本文と2026-11-26案B差替えコメント、#147、M22/postgres-designのDESIGN.md §11〜14とDECISIONS.md、M23/github-64-redesignのCONTRACT-PLANB.mdとDECISION.md。旧C/W・pin recoverと旧64-PG-R→54-PG-S→64-PG-Fの依存順は差替え済み。
+
+## 基準と再利用
+
+- .github: feature/issue-148、起点main `7dcd756327f9f77ea2481d4b058a40e7304f11dc`。引継ぎ済みのremote照合を再利用し、開始時のHEAD/origin/main一致とcleanを確認する。developはない。
+- Mod: `667d858c4f4388156daf042421a2f4f7a1033db1`。
+- DataModel/Host: 0.4.0、`aa0a3b7ed4221eae79c82acde15db536620548ca`。
+- Core: 0.2.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
+
+`release_inputs`の原本/タグ/POM/Host照合、Freezerとbundle hash、source lock、Registryの短いtransactionを再利用する。追加依存や自作migration/IPC/lock serviceは不要。Registry sqlite3を維持する。他ownerの#64 worktreeへ書き込まない。
+
+## 分割計画
+
+| スライス | 目的・変更範囲 | 完成条件 | 検証と依存 |
+|---|---|---|---|
+| S1 | 正式入力とPG bundle。contracts/runtime_bundle/release_inputs/database_adapter、PG検証とtest | 正式7成果物とhash/origin、clean Mod commitを固定。dataLayout v2の登録adapter 1件と外部rootなしを受付。runtime v3でstorage v2/PG layout/adapterを識別してfreeze/verify。新旧混入を拒否。PG起動/Host実行は後続まで拒否 | 固定Data/Host/Core/Modのみが前提。Python契約・release・bundle・adapter負例、実発行成果物の照合。実OSの起動・PG受入は含めない |
+| S2 | PG非秘密参照/context/承認profile。contracts、Mod vector、generation/runtime/template、secret/passfile保護 | Data#142/#143のdeployment/database/world/generation参照とgenerationで変わらないworld所有境界をdescriptorへ結束。固定profileだけ許可しURI/conninfo/PG*環境/未知property・旧SQLite承認再使用を拒否。JNA/java.io.tmpdirとwire3を維持。snapshot由来restore/reset/templateは未対応拒否 | S1確定commit＋固定Data/Mod API/vector。Windows/macOS所有者/親dir/ACL・差替え・非対話認証失敗。#64へ固定runtime/contextを渡す。H起動/認証生成は実装しない |
+| S3 | 容量確認と用途別割当。database_adapter、provision/capacity receipt、Registry前後照合 | PG data/WAL/DBの実volume記録をpurpose/operation/request/world/新generationへ結束。template0から未使用targetへ割当、CONNECT遮断・owner/ACL維持。NEW_GAMEのみFlyway初期化/新identity。RESTORE_EMPTYは未初期化検証とreceiptのみ。失敗DB/予約保持 | S2確定commit。専用fixture/fakeで不足/古い/欠落/別volume/共有cluster競合。実PGで用途取り違え/既存target/権限拒否。共有diskを枯渇させない |
+| S4 | NEW_GAME prepare/start。generation_control/runtime_control/template_initialization、承認/descriptor | S3 receiptから新layout世代を構築し、Data#143のworld lock/fence/正常保存記録とMod#631のM gateへ接続。I/Oは短いRegistry tx外、元lease/epoch/run/generation/requestを前後照合。start gateでCONNECT解放。#54なしでNEW_GAME成立 | S3確定commit。Windows/macOSの実bundle・実P/M prepare/start/正常保存/再起動、live writer/dirty拒否。実P未受入をunitで代替しない。#64全体を前提にしない |
+| S5 | RESTORE_EMPTY検証/adopt受入。限定fixture、receipt/guide | 実割当targetへ固定の全schema/data/post-data archiveを復元。#142検証→owner/ACL→#143新generation adopt→正常記録/Registry→start CONNECTの順序を確認。COMMITTED履歴/FK/trigger/Flyway/identity/sequenceを含む。DDL/data/post-data/ACL失敗は原本/targetを保持 | S3/S4確定commit。両OS・実PG受入。#54媒体CLIは二重実装せず、#54全体を前提にしない。#54は確定APIから媒体と全体実復元予行を完成。#64異常復旧受入だけがその媒体成果を待つ |
+
+S1をprepare/startから分離する理由は、現freezeが旧C/W helperを収録し、現generationが旧LAYOUT_ID固定であるため。固定入力とDBへの実作用を同じPRに混在させず、受付と実行許可を分離する。DB参照自体はinstanceごとの値なのでbundleへ入れず、S2のgeneration/descriptorで公開DTOへ結ぶ。
+
+## 完成条件9項目との対応
+
+| Issue順 | 現状との照合 | 完成スライス・受入 |
+|---|---|---|
+| 1 | runtime_bundleはv2/旧layout、generation_controlはLAYOUT_ID固定 | S1 freeze/verify、S3/S4 NEW_GAME prepare/start。両OS・実P必須 |
+| 2 | release_inputsの正式検証は再利用可能。旧profile/SQLite期待とC/W収録が残る | S1正式入力/Host、S2 profile/descriptor、S4実M |
+| 3 | database_adapterはHost配布/CLI固定まで。PG用途別割当なし | S3実割当、S5全archive復元 |
+| 4 | 旧generation/ReadyはPG検証→ACL→adopt順序ではない | S5順序mutation/実PG失敗保持、S4 start gate |
+| 5 | connection_profilesはManager用でPG固定接続profileとは別責務 | S2注入/環境負例、S3別world非作用、S5restore対象固定 |
+| 6 | local_ipc等の保護を再利用。PG slot/ACL実受入なし | S2両OS、S4実native/M、#64でH本人/固定閉包 |
+| 7 | runtime_control._space/copy_spaceは管理rootのみ | S3容量fixture、S5復元直前再確認。実配置は運用入力 |
+| 8 | Registryの短いtx/予約を再利用。PG結果不明receiptなし | S3/S4/S5 SQL/応答喪失/記録後失敗、元DB/target/予約保持 |
+| 9 | template_initializationは旧layout一致のみ。PG媒体未対応 | S2/S4拒否、S3/S5確定API/vector/容量参照の引渡し |
+
+## S1の不変契約
+
+`runtime.json`のschemaVersion=3はruntime manifestの版であり、dataLayout schemaVersion=2とは別。layoutId=`sushieric-generation-postgresql-v1`、storageContractVersion=2、databaseAdapter=`postgresql-pgdump-v1`を必須とする。旧runtime v1/v2と旧layoutを上書きしない。
+
+dataLayout v2の`databaseAdapters`は登録型`postgresql-pgdump-v1`だけを1件宣言し、`externalRoots`は空。実DBや秘密・URLを埋め込まない。generation/descriptorのDB参照はS2で固定Data APIへ接続する。PG snapshot manifestと媒体実行はまだ受付しない。
+
+成果物hash/originの正本は固定Mod commitの`gradle/postgresql-release-inputs.json`。Git blob原本のSHA-256だけを管理側でpinし、`inputs/postgresql-release-inputs.json`へ収録する。Windows checkoutのCRLFだけを読取時にLFへ揃え、原本hashと照合する。同じhash一覧を管理側に複製しない。DataModel JAR/POM、同版Host ZIP/POM、Core JAR/POM/moduleの7件を固定し、既存発行lock/Release原本/タグ/POM照合を継続する。Hostのdocs/vector/licenseは実配布形式として収録し、全byteをbundleで検証する。旧C/W helperと旧managed候補はPGへ収録しない。
+
+S1のfreeze/verifyは実JVM/PGを開始しない。PGのlaunch_commandとHost CLI選択は未対応として作用前拒否する。既存generation prepareとtemplate-initも旧layout限定なのでPGを拒否する。S1成功はNEW_GAME prepare/start、実P、両OSnative、実DB割当、実復元成功を意味しない。
+PGのserver/gameTest classpathは固定DataModel/Coreの実解決JARを各1件参照する必要がある。runtimeのlaunchと保存server profileも照合し、正式JARの収録だけで実使用済みとは扱わない。管理起動用profileの承認はS2の担当範囲とする。
+classpath・DLI classPathGroups・remapの参照先は、記録済み解決依存と固定したMod出力directoryに限定する。依存一覧外の追加JARは受け付けない。旧helperとmanaged候補の禁止パスはNFC/casefoldで判定し、旧C/W・proxyコマンド入口からのPG選択も拒否する。
+directoryは`classes/<hash>`という保存名だけで許可しない。固定Mod commitのsource root配下にある`build/classes/{java,kotlin}/{main,gametest,postgresFixture}`と`build/resources/{main,gametest,postgresFixture}`だけを、`inputs/mod-outputs.json` version 1へ記録する。記録はsourceCommitとoutputs（source相対path・bundle directory・全fileの相対path/size/SHA-256）を持ち、verifyは内容hashで導いたdirectory名とbundle実体を照合する。空出力も固定markerで検証する。通常serverはmainのみ、gameTestは3 source setを参照できる。
+出力記録のない旧S1 PG bundleは新しいverifyで受け付けない。既存bundleを変更・削除せず、検証済み入力から再freezeする。旧SQLite layout/runtimeの契約と保存データ形式は変更しない。
+PGの段階prepare→freezeは正式監査入力でprepareし、その準備IDだけをfreezeへ渡す。旧managed候補は渡さない。旧runtime v1/v2では従来どおり候補が必要。具体的な引数は[runtime出力ガイド](runtime-export-guide.md#正式ライブラリを使う場合)を参照する。
+正式監査入力/source lock v2の`publications`は固定Mod exporterの契約どおり6件を維持する。PGでは追加の`postgresqlCoreModule`にCore moduleの1件を指定する。欄はpublicationsと同じcoordinate/path/sha256/extension/classifier/originで、extensionはmodule、classifierは空文字。管理側でUUID別Mavenへコピーし、準備snapshotとbundleへ収録する。可搬lockではpathをfileへ変換する。Modへ渡すrecipeのpublicationsを7件へ変更しない。
+
+## 後続へ渡す確定物と残る設定
+
+- S1確定commit: runtime v3/dataLayout v2/adapter型、正式7成果物、Mod固定入力、旧helper非収録。#54/#64が消費する基盤。
+- S2: 非秘密DB参照/world所有境界/profile/context/vector。#64が単一H限定入口・認証生成/監督を担当。
+- S3: NEW_GAME/RESTORE_EMPTY API・用途固定receipt・容量参照/再確認・接続/owner/ACL境界。
+- S4/S5: maintenance/fence・正常保存記録・検証/adopt・Registry/start条件。#54が媒体と全体実復元、#64がH実結合と媒体後の異常復旧を担当する。
+
+S1にユーザー判断が必要な未確定仕様はない。後続のloopback/port、deployment、生成DB/role、root外secret/passfile、TLS、PG data/WAL配置と容量見積/有効期限は運用時に確定し、推測で埋めない。Data API不足が判明した場合はメインへ返し、共有契約を独断で変更しない。
+
+Python test前RAM 8GiB、Gradle/Java helper前16GiB、PG起動前24GiB、全てC 100GiB以上を小数比較する。PG容量負例は専用fixture/fake。禁止ポート・保持資源・共有PG service・他worktree/プロセスへ作用しない。

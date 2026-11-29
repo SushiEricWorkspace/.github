@@ -49,17 +49,21 @@ def _check_jar(data):
         raise ContractError("adapter: runtime JAR形式が不正です") from error
 
 
-def _archive(data):
+def _archive(data, *, postgresql=False):
     entries = {}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for entry in archive.infolist():
             if entry.is_dir():
-                _require(entry.filename == "lib/", "未知の配布directoryです")
+                _require(entry.filename in ({"lib/", "vectors/", "licenses/"} if postgresql else {"lib/"}),
+                         "未知の配布directoryです")
                 continue
             name = entry.filename
             validate_relative_path(name)
             _require(not stat.S_ISLNK(entry.external_attr >> 16), "配布内リンクは使用できません")
-            _require(name in {"README.md", "world-run-state.md", "world-import-candidate.md"} or
+            documentation = postgresql and (name == "host-database-adapter.md" or re.fullmatch(
+                r"postgresql-[a-z0-9-]+\.md|vectors/(?:postgresql-[a-z0-9-]+\.json|PostgresConnectionProfileTest\.kt)"
+                r"|licenses/[A-Za-z0-9.-]+\.(?:txt|md|json)", name) is not None)
+            _require(name in {"README.md", "world-run-state.md", "world-import-candidate.md"} or documentation or
                      re.fullmatch(r"lib/[^/]+\.jar", name) is not None, "未知の配布fileです")
             _require(";" not in name, "配布名にclasspath区切り文字は使用できません")
             _require(name not in entries, "配布fileが重複しています")
@@ -102,7 +106,8 @@ def freeze_host_adapter(freezer, lock, data_model_coordinate, data_model_jar):
         _require(digest(data) == item["sha256"], "発行lockから配布が変わりました")
         paths[path.suffix] = path
     _pom(freezer.read(paths[".pom"]), coordinate)
-    entries = _archive(freezer.read(paths[".zip"]))
+    from .postgresql_bundle import MODEL_COORDINATE
+    entries = _archive(freezer.read(paths[".zip"]), postgresql=data_model_coordinate == MODEL_COORDINATE)
     model_hash = digest(freezer.read(data_model_jar))
     own = [name for name, data in entries.items() if name.startswith("lib/") and digest(data) == model_hash]
     _require(len(own) == 1, "配布のDataModel JARとMod固定JARが一致しません")
@@ -147,7 +152,7 @@ def verify_host_adapter(root):
                      and digest(regular_bytes(root / descriptor[field])) == publications[0]["sha256"],
                      "実使用Hostと監査済みZIP/POMが一致しません")
     _pom(regular_bytes(root / descriptor["pom"]), descriptor["coordinate"])
-    entries = _archive(regular_bytes(root / descriptor["archive"]))
+    entries = _archive(regular_bytes(root / descriptor["archive"]), postgresql=runtime["schemaVersion"] == 3)
     expected = [{"path": "adapter/host/" + name, "kind": "regular", "size": len(data), "sha256": digest(data)}
                 for name, data in sorted(entries.items())]
     _require(descriptor["files"] == expected, "配布file集合・hashが一致しません")
@@ -173,7 +178,8 @@ def verify_host_adapter(root):
 def host_adapter_command(root: Path):
     """固定bundleのJDK/公開CLIだけを選ぶ。stdin本文・world/shopはこの関数で追加しない。"""
     from .runtime_bundle import verify_bundle
-    verify_bundle(root)
+    runtime = verify_bundle(root)
+    _require(runtime["schemaVersion"] != 3, "PGの限定Host入口は未対応です")
     descriptor = verify_host_adapter(root)
     _require(descriptor["platform"] == platform.system() and descriptor["machine"] == platform.machine(),
              "作成OS/アーキテクチャが異なります")

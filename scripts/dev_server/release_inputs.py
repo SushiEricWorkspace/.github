@@ -46,6 +46,24 @@ def expected_files(selected):
     return result
 
 
+def publication_inputs(lock):
+    """Mod用6件を維持し、管理側だけが使うCore moduleを加える。"""
+    return lock.get("publications", []) + ([lock["postgresqlCoreModule"]] if "postgresqlCoreModule" in lock else [])
+
+
+def verify_publication_layout(lock):
+    """Mod用6件と管理側Core moduleの配置を別々に照合する。"""
+    selected = lock["librarySelection"]
+    key = lambda entry: (entry["coordinate"], entry["extension"], entry["classifier"])
+    expected = expected_files(selected)
+    require(len(lock["publications"]) == len(expected) and
+            {key(entry) for entry in lock["publications"]} == {key(entry) for entry in expected},
+            "Mod用の正式6成果物の配置が一致しません")
+    if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
+        require("postgresqlCoreModule" in lock and key(lock["postgresqlCoreModule"]) ==
+                (selected["combatCoreCoordinate"], "module", ""), "管理側のCore module固定入力が必要です")
+
+
 def _gh(*args):
     process = subprocess.run(["gh", *args], capture_output=True)
     require(process.returncode == 0, "GitHubの読取りに失敗しました")
@@ -87,21 +105,25 @@ def _safe_evidence(value):
 
 
 def verify_libraries(lock, root=None, *, online=False):
-    """6成果物・証跡・POM・Hostを照合する。online時はRelease原本とタグも照合する。"""
+    """成果物・証跡・POM・Hostを照合する。online時はRelease原本とタグも照合する。"""
     require(lock.get("sourceLockVersion") == 2, "source lock v2が必要です")
     selected = lock["librarySelection"]
     require(selected == selection(selected["dataModelCoordinate"].split(":")[-1],
                                   selected["combatCoreCoordinate"].split(":")[-1]), "選択GAVが不正です")
     expected = expected_files(selected)
+    verify_publication_layout(lock)
+    if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
+        expected.append(dict(coordinate=selected["combatCoreCoordinate"], extension="module", classifier="",
+                             filename="sushieric-combat-core-0.2.0.module"))
     key = lambda entry: (entry["coordinate"], entry["extension"], entry["classifier"])
-    publications = lock["publications"]
+    publications = publication_inputs(lock)
     path_field = "path" if root is None else "file"
     require(all(entry.keys() == {"coordinate", path_field, "sha256", "extension", "classifier", "origin"}
                 for entry in publications), "成果物に未定義の欄があります")
     require(all(entry.keys() == {path_field, "sha256"} for entry in lock["publicationEvidence"]),
             "発行証跡に未定義の欄があります")
-    require(len(publications) == 6 and {key(entry) for entry in publications} == {key(entry) for entry in expected},
-            "選択した6成果物が必要です")
+    require(len(publications) == len(expected) and {key(entry) for entry in publications} == {key(entry) for entry in expected},
+            "選択した全成果物が必要です")
 
     def read(entry):
         name = entry["path" if root is None else "file"]
@@ -146,9 +168,11 @@ def verify_libraries(lock, root=None, *, online=False):
                 and record["destination"] == destination and record["version"] == entry["coordinate"].split(":")[2],
                 "発行元・配布先・版が一致しません")
         notation = entry["coordinate"] + (f":{entry['classifier']}@{entry['extension']}" if entry["classifier"] else "")
-        matches = [artifact for artifact in record["artifacts"] if artifact ==
-                   dict(coordinate=notation, file=item["filename"], sha256=entry["sha256"])]
+        expected_artifact = dict(coordinate=notation, file=item["filename"], sha256=entry["sha256"])
+        matches = [artifact for artifact in record["artifacts"] if all(
+                   artifact.get(key) == value for key, value in expected_artifact.items())]
         require(len(matches) == 1, "発行原本のGAV/hashと一致しません")
+        require("bytes" not in matches[0] or matches[0]["bytes"] == len(data), "発行原本のサイズと一致しません")
         if entry["extension"] == "pom":
             _pom(data, entry["coordinate"])
         contents[key(entry)] = data
@@ -160,7 +184,9 @@ def verify_libraries(lock, root=None, *, online=False):
                     and entry.findtext("m:artifactId", default="", namespaces=ns).startswith("sushieric-datamodel")]
     require(len(dependencies) == 1 and ":".join(dependencies[0].findtext("m:" + part, default="", namespaces=ns)
             for part in ("groupId", "artifactId", "version")) == selected["dataModelCoordinate"], "Core POMのDataModelが一致しません")
-    archive = _archive(contents[(selected["hostAdapterCoordinate"], "zip", "runtime")])
+    from .postgresql_bundle import MODEL_COORDINATE
+    archive = _archive(contents[(selected["hostAdapterCoordinate"], "zip", "runtime")],
+                       postgresql=selected["dataModelCoordinate"] == MODEL_COORDINATE)
     model = contents[(selected["dataModelCoordinate"], "jar", "")]
     require(sum(data == model for name, data in archive.items() if name.startswith("lib/")) == 1,
             "HostとModのDataModel JARが一致しません")
@@ -183,6 +209,8 @@ def capture_release_inputs(lock, input_path, repository):
     selected = supplied["librarySelection"]
     candidate = dict(lock, sourceLockVersion=2, librarySelection=selected,
                      publicationEvidence=supplied["publicationEvidence"], publications=supplied["publications"])
+    if "postgresqlCoreModule" in supplied:
+        candidate["postgresqlCoreModule"] = supplied["postgresqlCoreModule"]
     verify_libraries(candidate, online=True)
     result = deepcopy(candidate)
     for index, entry in enumerate(result["publicationEvidence"]):
@@ -190,7 +218,7 @@ def capture_release_inputs(lock, input_path, repository):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(regular_bytes(Path(entry["path"])))
         entry["path"] = str(target.absolute())
-    for entry in result["publications"]:
+    for entry in publication_inputs(result):
         group, module, version = entry["coordinate"].split(":")
         target = repository / group.replace(".", "/") / module / version / Path(entry["path"]).name
         target.parent.mkdir(parents=True, exist_ok=True)

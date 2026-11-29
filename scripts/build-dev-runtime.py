@@ -79,6 +79,7 @@ def recipe_classpath(recipe: dict) -> list[str]:
 
 
 def save_prepared(store: Path, build_id: str, state: dict) -> Path:
+    from dev_server.release_inputs import publication_inputs
     directory = prepared_directory(store, build_id)
     _directory(directory.parent)
     directory.parent.mkdir(exist_ok=True)
@@ -89,7 +90,7 @@ def save_prepared(store: Path, build_id: str, state: dict) -> Path:
     files = [(Path(state["sourceLock"]), directory / "source-lock.json", state["sourceLockSha256"]),
              (Path(state["recipe"]), directory / "recipe.json", state["recipeSha256"])]
     files.extend((Path(item["path"]), directory / "publications" / f"{index:04d}-{Path(item['path']).name}",
-                  item["sha256"]) for index, item in enumerate(lock.get("publications", []) + lock.get("publicationEvidence", [])))
+                  item["sha256"]) for index, item in enumerate(publication_inputs(lock) + lock.get("publicationEvidence", [])))
     saved = []
     for source, destination, expected_hash in files:
         data = regular_bytes(source)
@@ -109,6 +110,7 @@ def save_prepared(store: Path, build_id: str, state: dict) -> Path:
 
 
 def load_prepared(store: Path, build_id: str, task_id: str, owner: str) -> tuple[dict, Path]:
+    from dev_server.release_inputs import publication_inputs
     if not re.fullmatch(r"[0-9a-f]{32}", build_id):
         raise ContractError("prepare: 準備IDは32桁のbuild IDが必要です")
     directory = prepared_directory(store, build_id)
@@ -131,14 +133,14 @@ def load_prepared(store: Path, build_id: str, task_id: str, owner: str) -> tuple
     if digest(canonical(lock)) != state["sourceLockSha256"]:
         raise ContractError("prepare: source lockのcanonical hashが一致しません")
     verify_sources(lock)
-    for item in lock.get("publications", []) + lock.get("publicationEvidence", []):
+    for item in publication_inputs(lock) + lock.get("publicationEvidence", []):
         if digest(regular_bytes(Path(item["path"]))) != item["sha256"]:
             raise ContractError("prepare: 公開物が準備後に変更されています")
     expected_files = [(lock_path, directory / "source-lock.json", state["sourceLockSha256"]),
                       (recipe_path, directory / "recipe.json", state["recipeSha256"])]
     expected_files.extend((Path(item["path"]), directory / "publications" /
                            f"{index:04d}-{Path(item['path']).name}", item["sha256"])
-                          for index, item in enumerate(lock.get("publications", []) + lock.get("publicationEvidence", [])))
+                          for index, item in enumerate(publication_inputs(lock) + lock.get("publicationEvidence", [])))
     expected_saved = [{"source": str(source), "path": str(saved), "sha256": expected_hash}
                       for source, saved, expected_hash in expected_files]
     if state.get("savedFiles") != expected_saved:
@@ -193,7 +195,7 @@ def main():
     parser.add_argument("--with-core", action="store_true", help="Coreを検証・発行する。Modへ未接続の依存を追加はしない")
     parser.add_argument("--managed-profile", type=Path, help="通常M用exact Profileの明示候補。承認はsuperviseで別途指定")
     parser.add_argument("--prepared-id", help="freezeするprepareのbuild ID")
-    parser.add_argument("--release-input-lock", type=Path, help="Release原本と取得済み6成果物を含む正式監査入力")
+    parser.add_argument("--release-input-lock", type=Path, help="Release原本と取得済み全成果物を含む正式監査入力")
     args = parser.parse_args()
     if args.release_input_lock is not None and (args.manager or args.with_core or args.stage == "freeze"):
         raise ContractError("release: 正式版監査入力はprepare/一括実行で指定し、manager/with-coreと併用しません")
@@ -210,8 +212,8 @@ def main():
         names.add("SushiEricCombatCore")
     github = task_github(root, Path(__file__))
     if args.stage == "freeze":
-        if profile_raw is None or not args.prepared_id:
-            raise ContractError("freeze: --prepared-idと独立供給された--managed-profileが必要です")
+        if not args.prepared_id:
+            raise ContractError("freeze: --prepared-idが必要です")
         if args.manager or args.with_core:
             raise ContractError("freeze: prepare時のbuild選択肢は準備記録から読み取ります")
         task_id = root.name
@@ -219,6 +221,12 @@ def main():
         with build_lock(root / ".build.lock"):
             state, prepared_path = load_prepared_for_freeze(
                 root, args.store.absolute(), args.prepared_id, task_id, args.owner)
+            from dev_server.postgresql_bundle import MODEL_COORDINATE
+            postgresql = state["dataModelCoordinate"] == MODEL_COORDINATE
+            if postgresql and profile_raw is not None:
+                raise ContractError("freeze: PGには旧managed候補を指定できません")
+            if not postgresql and profile_raw is None:
+                raise ContractError("freeze: 独立供給された--managed-profileが必要です")
             names = set(state["repos"])
             record_path = records.records / task_id / f"{args.prepared_id}.json"
             build_record = json.loads(regular_bytes(record_path))
@@ -238,12 +246,14 @@ def main():
                     raise ContractError("freeze: exporter開始直前のrecipe/source lock hashが一致しません")
                 source_lock = json.loads(source_lock_raw)
                 exporter = recorded_exporter(github, source_lock)
-                if regular_bytes(args.managed_profile) != profile_raw:
+                if profile_raw is not None and regular_bytes(args.managed_profile) != profile_raw:
                     raise ContractError("freeze: 明示Profileが開始前に変更されました")
-                subprocess.run([sys.executable, "-B", str(exporter), "--recipe", state["recipe"],
-                                "--source-lock", state["sourceLock"], "--store", str(args.store.absolute()),
-                                "--managed-profile", str(args.managed_profile.absolute())], cwd=github, check=True)
-                if regular_bytes(args.managed_profile) != profile_raw:
+                command = [sys.executable, "-B", str(exporter), "--recipe", state["recipe"],
+                           "--source-lock", state["sourceLock"], "--store", str(args.store.absolute())]
+                if profile_raw is not None:
+                    command.extend(["--managed-profile", str(args.managed_profile.absolute())])
+                subprocess.run(command, cwd=github, check=True)
+                if profile_raw is not None and regular_bytes(args.managed_profile) != profile_raw:
                     raise ContractError("freeze: 明示Profileがexport中に変更されました")
                 verify_sources(source_lock)
                 registered_task(root, args.owner, names)

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .build_inputs import canonical, digest, portable_lock, regular_bytes, verify_sources
-from .contracts import ContractError, LAYOUT_ID, validate, validate_relative_path
+from .contracts import ContractError, LAYOUT_ID, POSTGRESQL_LAYOUT_ID, POSTGRESQL_ADAPTER, validate, validate_relative_path
 
 
 def _require(condition: bool, message: str):
@@ -20,11 +20,11 @@ def _require(condition: bool, message: str):
 
 
 def require_data_generation(manifest: dict, generation: str) -> None:
-    """verify_bundle済みDataModel runtime（v2）の管理世代だけをcanonical UUIDへ限定する。
+    """verify_bundle済みDataModel runtime（v2/v3）の管理世代だけをcanonical UUIDへ限定する。
 
     旧Common runtime（v1）やtemplateId等の名前は対象にせず、既存値を変換しない。
     """
-    if manifest["schemaVersion"] != 2:
+    if manifest["schemaVersion"] not in (2, 3):
         return
     message = "DataModel runtimeの管理世代はcanonical UUIDで指定してください"
     _require(type(generation) is str, message)
@@ -463,6 +463,10 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
     _require(recipe["javaVersion"].startswith("21."), "jdk: JDK 21が必要です")
     verify_sources(lock)
     release = recipe["recipeVersion"] == 3
+    from .postgresql_bundle import MODEL_COORDINATE, freeze_inputs
+    postgresql = recipe["dataModelCoordinate"] == MODEL_COORDINATE
+    _require(not postgresql or release and managed_profile_path is None,
+             "recipe: PGは正式入力専用です。旧managed候補は使用できません")
     _require((lock["sourceLockVersion"] == 2) == release, "recipe: 入力lockとrecipeの版が一致しません")
     if release:
         _require(all(recipe.get(key) == lock[key] for key in
@@ -489,6 +493,10 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
     store.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=store))
     freezer = Freezer(staging)
+    if postgresql:
+        freeze_inputs(freezer, lock)
+        from .postgresql_bundle import verify_dependency_selection
+        verify_dependency_selection(recipe["artifacts"] + recipe["plugins"], lock["librarySelection"])
     _require(bool(recipe.get("dependencyInputs")), "recipe: コンパイル前の依存lockがありません")
     for entry in recipe["dependencyInputs"]:
         _require(digest(freezer.read(Path(entry["path"]))) == entry["sha256"],
@@ -527,6 +535,9 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
             pom = model_pom
             dependencies.append({"coordinate": artifact["coordinate"], "file": freezer.copy(pom)})
     freezer.write("inputs/dependencies.json", canonical(dependencies))
+    if postgresql:
+        from .postgresql_bundle import freeze_mod_outputs
+        freeze_mod_outputs(freezer, lock)
     publications = []
     for item in lock.get("publications", []):
         path = Path(item["path"])
@@ -544,10 +555,11 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
     freezer.write("inputs/publications.json", canonical(publications))
     from .database_adapter import freeze_host_adapter
     freeze_host_adapter(freezer, lock, recipe["dataModelCoordinate"], data_model_jar)
-    from .offline_controller_bundle import freeze_offline_controller
-    freeze_offline_controller(freezer, lock, recipe)
-    from .database_proxy_bundle import freeze_proxy
-    freeze_proxy(freezer, lock, recipe, profiles)
+    if not postgresql:
+        from .offline_controller_bundle import freeze_offline_controller
+        freeze_offline_controller(freezer, lock, recipe)
+        from .database_proxy_bundle import freeze_proxy
+        freeze_proxy(freezer, lock, recipe, profiles)
     tools = [{"name": "jdk", "version": recipe["javaVersion"],
               "sha256": freezer.copy_tree(Path(recipe["javaHome"]), "jdk")},
              {"name": "gradle", "version": recipe["gradleVersion"],
@@ -577,6 +589,9 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
                 "javaVersion": recipe["javaVersion"], "dataModelCoordinate": recipe["dataModelCoordinate"],
                 "files": _files(staging), "sources": [source["record"] for source in lock["sources"]],
                 "tools": tools, "launch": {key: profiles["server"][key] for key in ("mainClass", "classpath", "jvmArgs")}}
+    if postgresql:
+        manifest.update(schemaVersion=3, layoutId=POSTGRESQL_LAYOUT_ID,
+                        storageContractVersion=2, databaseAdapter=POSTGRESQL_ADAPTER)
     manifest["artifactId"] = digest(canonical({key: value for key, value in manifest.items() if key != "artifactId"}))
     validate("runtime", manifest)
     freezer.write("runtime.json", canonical(manifest))
@@ -598,7 +613,7 @@ def verify_bundle(root: Path) -> dict:
              "runtime: artifactIdまたはCOMPLETEが一致しません")
     observed = [entry for entry in _files(root) if entry["path"] not in {"runtime.json", "COMPLETE"}]
     _require(observed == manifest["files"], "runtime: ファイル集合・サイズ・hashが一致しません")
-    if manifest["schemaVersion"] == 2 and ":sushieric-datamodel:" in manifest["dataModelCoordinate"]:
+    if manifest["schemaVersion"] >= 2 and ":sushieric-datamodel:" in manifest["dataModelCoordinate"]:
         from .release_inputs import verify_libraries
         lock = json.loads(regular_bytes(root / "inputs/source-lock.json"))
         verify_libraries(lock, root)
@@ -616,7 +631,12 @@ def verify_bundle(root: Path) -> dict:
             validate_relative_path(jars[0]["file"])
             _require(digest(regular_bytes(root / jars[0]["file"])) == publication["sha256"],
                      "runtime: 解決JARと正式発行hashが一致しません")
+        if manifest["schemaVersion"] == 3:
+            from .postgresql_bundle import verify_postgresql_bundle
+            verify_postgresql_bundle(root, manifest, lock)
     from .database_adapter import DESCRIPTOR, verify_host_adapter
+    _require(manifest["schemaVersion"] != 3 or (root / DESCRIPTOR).exists(),
+             "runtime: PGには固定Host配布が必要です")
     if (root / DESCRIPTOR).exists():
         verify_host_adapter(root)
     from .offline_controller_bundle import DESCRIPTOR as OFFLINE_DESCRIPTOR, DIRECTORY as OFFLINE_DIRECTORY, verify_offline_controller
@@ -636,7 +656,8 @@ def launch_command(root: Path, profile: str, run: Path, *, auxiliary: Path | Non
 
     通常Mはmanaged_contextと全7項目、GTは既5項目。承認・JVM開始は呼出側の責務。
     """
-    verify_bundle(root)
+    manifest = verify_bundle(root)
+    _require(manifest["schemaVersion"] != 3, "launch: PGの割当・承認・start gateは未対応です")
     if managed_context is not None:
         _require(profile == "server" and jvm_properties is not None
                  and jvm_properties.keys() == {"instanceId", "generationId", "startNonce", "proofPath", "runtimeManifest",

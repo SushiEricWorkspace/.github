@@ -37,6 +37,26 @@
     "tool": {"type": "object", "properties": {
       "name": {"ref": "text"}, "version": {"ref": "text"}, "sha256": {"ref": "hash"}
     }},
+    "dataLayoutV2": {"type": "object", "properties": {
+      "schemaVersion": {"type": "integer", "enum": [2]},
+      "layoutId": {"type": "string", "enum": ["sushieric-generation-postgresql-v1"]},
+      "roots": {"ref": "roots"}, "externalRoots": {"type": "array", "maxItems": 0, "items": {"ref": "text"}},
+      "databaseAdapters": {"type": "array", "minItems": 1, "maxItems": 1,
+        "items": {"type": "string", "enum": ["postgresql-pgdump-v1"]}},
+      "rootFiles": {"ref": "paths"}, "excludedPaths": {"ref": "paths"}, "transformVersion": {"ref": "version"}
+    }},
+    "runtimeV3": {"type": "object", "properties": {
+      "schemaVersion": {"type": "integer", "enum": [3]}, "artifactId": {"ref": "hash"}, "layoutId": {"ref": "text"},
+      "storageContractVersion": {"type": "integer", "enum": [2]},
+      "databaseAdapter": {"type": "string", "enum": ["postgresql-pgdump-v1"]},
+      "development": {"ref": "true"}, "javaVersion": {"type": "string", "pattern": "^21\\.[0-9]+\\.[0-9]+.*$"},
+      "dataModelCoordinate": {"ref": "text"}, "files": {"ref": "files"},
+      "sources": {"type": "array", "minItems": 1, "items": {"ref": "source"}},
+      "tools": {"type": "array", "minItems": 1, "items": {"ref": "tool"}},
+      "launch": {"type": "object", "properties": {
+        "mainClass": {"ref": "text"}, "classpath": {"ref": "paths"}, "jvmArgs": {"type": "array", "items": {"ref": "text"}}
+      }}
+    }},
     "runtimeV2": {"type": "object", "properties": {
       "schemaVersion": {"type": "integer", "enum": [2]}, "artifactId": {"ref": "hash"}, "layoutId": {"ref": "text"},
       "development": {"ref": "true"}, "javaVersion": {"type": "string", "pattern": "^21\\.[0-9]+\\.[0-9]+.*$"},

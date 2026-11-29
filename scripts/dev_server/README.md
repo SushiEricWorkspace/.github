@@ -2,6 +2,7 @@
 
 タスクのソースworktreeを作成・引き継ぎ・削除する場合は[worktreeガイド](worktrees-guide.md)を参照してください。
 固定した開発runtimeを出力する場合は[runtime出力ガイド](runtime-export-guide.md)を参照してください。
+PostgreSQL固定bundleの受付範囲と後続計画は[PG bundleガイド](postgresql-bundle-guide.md)を参照してください。
 宣言設定・貸出Registry・supervisorを扱う場合は[監督・貸出ガイド](supervisor-guide.md)を参照してください。
 実機用のOS別初期ワールド作成は[テンプレートガイド](template-guide.md#新しいビルド管理rootでの初期ワールド作成)、固定bundleの起動停止は[runtime制御ガイド](runtime-control-guide.md)を参照してください。
 人間用の一括起動・状態確認・保存停止は[一括操作ガイド](human-server-guide.md)を参照してください。
@@ -34,8 +35,9 @@ python3.12 -B -m unittest discover -s scripts -p test_contracts.py -v
 definitions/contractsをrefで参照し、objectのpropertiesは全て必須・未知項目禁止です。
 型、enum、minimum/maximum、minLength、pattern、minItems/maxItems、items、パスformatを
 `contracts.py`で検査し、項目間制約も同じモジュールへ集約します。
-runtimeはschemaVersionでv1/v2を厳密選択します。v1の旧Commonキーは保存済bundleの読取専用、
-v2のdataModelCoordinateとSushiEricDataModel入力記録は新規出力用です。ほかの契約のversionは1を維持します。
+runtimeはschemaVersionでv1/v2/v3を厳密選択します。v1の旧Commonキーは保存済bundleの読取専用、
+v2は従来のDataModel入力、v3はPG正式入力専用です。dataLayout v2は登録PG adapter 1件だけを宣言します。
+PGの実DB参照・prepare/start・媒体実行は後続実装であり、bundleの受付成功から実行可能とは判断しません。
 instanceは静的割当の契約です。lease/state/epoch等はRegistryとsupervisorが管理します。
 runtime/manifest/validationのhash・nonceは形式検査だけでは証跡になりません。
 

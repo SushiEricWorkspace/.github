@@ -15,6 +15,8 @@ CONTRACT = json.loads(Path(__file__).with_name("contracts-v1.json").read_text(en
 TYPES = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
 ROOT_FILES = {"server.properties", "ops.json", "whitelist.json", "banned-players.json", "banned-ips.json"}
 LAYOUT_ID = "sushieric-generation-v1"
+POSTGRESQL_LAYOUT_ID = "sushieric-generation-postgresql-v1"
+POSTGRESQL_ADAPTER = "postgresql-pgdump-v1"
 
 
 def _require(condition: bool, path: str, reason: str) -> None:
@@ -91,9 +93,11 @@ def validate(kind: str, value: dict) -> None:
     schema = CONTRACT["contracts"][kind]
     if kind == "runtime":
         _require(type(value) is dict and type(value.get("schemaVersion")) is int
-                 and value["schemaVersion"] in (1, 2), kind, "未知のruntime versionです")
-        if value["schemaVersion"] == 2:
-            schema = CONTRACT["definitions"]["runtimeV2"]
+                 and value["schemaVersion"] in (1, 2, 3), kind, "未知のruntime versionです")
+        if value["schemaVersion"] in (2, 3):
+            schema = CONTRACT["definitions"][f"runtimeV{value['schemaVersion']}"]
+    if kind == "dataLayout" and type(value) is dict and value.get("schemaVersion") == 2:
+        schema = CONTRACT["definitions"]["dataLayoutV2"]
     _validate(value, schema, kind)
     if kind == "inventory":
         _require(value["reserveBytes"] < value["quotaBytes"], kind, "reserveBytesはquotaBytesより小さくしてください")
@@ -125,27 +129,32 @@ def validate(kind: str, value: dict) -> None:
     if kind in {"runtime", "manifest"}:
         _unique_files(value["files"], kind)
     if kind == "runtime":
-        _require(value["layoutId"] == LAYOUT_ID, kind, "未知のdata-layoutです")
         version = value["schemaVersion"]
+        from .postgresql_bundle import MODEL_COORDINATE, MOD_COMMIT
+        _require(value["layoutId"] == (POSTGRESQL_LAYOUT_ID if version == 3 else LAYOUT_ID),
+                 kind, "runtimeとdata-layoutが一致しません")
         coordinate = value["commonCoordinate" if version == 1 else "dataModelCoordinate"]
         module = "common" if version == 1 else "datamodel"
         development_coordinate = re.fullmatch(r"io\.github\.sushiericworkspace:sushieric-" + module + r"-mod-dev:0\.1\.0-dev\.[0-9]{17}"
                              + r"(?:\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})" + ("?" if version == 1 else ""), coordinate)
         release_coordinate = False
-        if version == 2 and coordinate.startswith("io.github.sushiericworkspace:sushieric-datamodel:"):
+        if version >= 2 and coordinate.startswith("io.github.sushiericworkspace:sushieric-datamodel:"):
             from .release_inputs import SEMVER
             release_version = coordinate.split(":")[-1]
             release_coordinate = (re.fullmatch(r"io\.github\.sushiericworkspace:sushieric-datamodel:" + SEMVER, coordinate) is not None
                                   and "SNAPSHOT" not in release_version.upper() and release_version != "0.2.0")
         _require(development_coordinate is not None or release_coordinate, kind, "提供元の完全なMod座標が必要です")
+        _require((version == 3) == (coordinate == MODEL_COORDINATE), kind, "PG正式版と旧runtimeを混在させられません")
         files = {entry["path"] for entry in value["files"]}
         _require(bool(value["launch"]["classpath"]) and all(
             entry in files or any(file.startswith(entry + "/") for file in files)
             for entry in value["launch"]["classpath"]), kind, "classpathはbundle内の記録済みファイル/ディレクトリに限定します")
         source_repos = {entry["repo"] for entry in value["sources"]}
+        _require(version == 3 or not any(source["repo"] == "SushiEricServerMod" and source["commit"] == MOD_COMMIT
+                                        for source in value["sources"]), kind, "PG Modと旧runtimeを混在させられません")
         provider = "Common" if version == 1 else "SushiEricDataModel"
         _require(source_repos >= {provider, "SushiEricServerMod"}, kind, "提供元とModの入力記録が必要です")
-        if version == 2:
+        if version >= 2:
             _require("Common" not in source_repos, kind, "v2へ旧提供元名を混在させられません")
         _require({entry["name"] for entry in value["tools"]} >= {"jdk", "gradle", "loom", "minecraft", "yarn", "fabric-loader", "fabric-api", "kotlin"}, kind, "実行・ビルドツールの固定記録が必要です")
         for key, name in (("sources", "repo"), ("tools", "name")):
