@@ -1,8 +1,8 @@
 """秘密slotのACL/保持とpassfileの作用前拒否。秘密は失敗出力へ含めない。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -117,7 +117,7 @@ class PostgresqlSecretTests(unittest.TestCase):
         @contextmanager
         def accept(*args, **kwargs): yield settings
         with patch("dev_server.runtime_bundle.verify_bundle", return_value=dict(schemaVersion=3, artifactId=descriptor["artifactId"])), \
-             patch("dev_server.runtime_bundle.validate_bundle_managed_launch") as exact, \
+             patch("dev_server.runtime_bundle._validate_verified_managed_launch") as exact, \
              patch("dev_server.runtime_bundle.regular_bytes", return_value=manifest_raw), \
              patch("dev_server.postgresql_secrets.approved_inputs", accept):
             with approved_launch_inputs(Path("C:/bundle"), context, {}, canonical(descriptor),
@@ -130,6 +130,57 @@ class PostgresqlSecretTests(unittest.TestCase):
                     with approved_launch_inputs(Path("C:/bundle"), changed, {}, canonical(descriptor),
                                                 settings_path=context["postgresSettings"], data_roots=[]):
                         self.fail("別起動入力を受け付けました")
+
+    def test_mac_path_and_ancestor_swap_rejected_before_yield_and_on_exit(self):
+        for target in (None, "file", "root", "sub", "ancestor", "held-parent"):
+            for timing in ("read", "scope"):
+                with self.subTest(target=target, timing=timing), ExitStack() as stack:
+                    paths = {2: "/fixture", 3: "/fixture/vault", 4: "/fixture/vault/sub", 5: "/fixture/vault/sub/password"}
+                    opened, closed, path_stats = [], [], []
+                    changed = False
+                    def info(fd, swapped=False):
+                        return SimpleNamespace(st_dev=1, st_ino=fd + (100 if swapped else 0),
+                            st_mode=(stat.S_IFREG | 0o600) if fd == 5 else (stat.S_IFDIR | 0o700),
+                            st_uid=10, st_gid=10, st_nlink=1, st_size=1, st_mtime_ns=1, st_ctime_ns=1)
+                    def open_file(*args, **kwargs):
+                        opened.append(len(opened) + 1)
+                        return opened[-1]
+                    def read(*args):
+                        nonlocal changed
+                        changed = timing == "read"
+                        return b"p"
+                    def path_stat(path, **kwargs):
+                        path_stats.append(str(path))
+                        fd = next(fd for fd, name in paths.items() if name == str(path))
+                        selected = {"file": 5, "root": 3, "sub": 4, "ancestor": 2}.get(target)
+                        return info(fd, changed and fd == selected)
+                    stack.enter_context(patch("dev_server.postgresql_secrets.Path", PurePosixPath))
+                    stack.enter_context(patch("dev_server.postgresql_secrets.supported_os"))
+                    stack.enter_context(patch("os.name", "posix"))
+                    stack.enter_context(patch("sys.platform", "darwin"))
+                    for flag, value in (("O_DIRECTORY", 0x100), ("O_NOFOLLOW", 0x200), ("O_NONBLOCK", 0x400)):
+                        stack.enter_context(patch.object(os, flag, value, create=True))
+                    stack.enter_context(patch("os.open", side_effect=open_file))
+                    stack.enter_context(patch("os.fstat", side_effect=lambda fd: info(fd, changed and target == "held-parent" and fd == 3)))
+                    stack.enter_context(patch("os.stat", side_effect=path_stat))
+                    stack.enter_context(patch("os.read", side_effect=read))
+                    stack.enter_context(patch("os.close", side_effect=closed.append))
+                    acl = stack.enter_context(patch("dev_server.postgresql_secrets._mac_private"))
+                    yielded = False
+                    def consume():
+                        nonlocal yielded, changed
+                        with private_file("/FIXTURE/VAULT", paths[5], data_roots=["/data"]) as raw:
+                            yielded = True
+                            self.assertEqual(b"p", raw)
+                            self.assertEqual(set(paths.values()), set(path_stats))
+                            self.assertIn(PurePosixPath("/fixture/vault"), [call.args[0] for call in acl.call_args_list])
+                            changed = timing == "scope"
+                    if target is None:
+                        consume()
+                    else:
+                        with self.assertRaises(ContractError): consume()
+                    self.assertEqual(target is None or timing == "scope", yielded)
+                    self.assertEqual(opened[::-1], closed)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows ACL/handleのnative試験")

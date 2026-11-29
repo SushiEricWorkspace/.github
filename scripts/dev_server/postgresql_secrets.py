@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from .local_ipc import supported_os
+from .contracts import path_identity
 from .postgresql_context import approve_context, require, require_outside, validate_connection, validate_libpq_request
 
 
@@ -32,7 +33,8 @@ def private_file(root, path, *, data_roots):
     root, path = Path(root), Path(path)
     require(bool(data_roots), "保護対象のデータrootが必要です")
     require_outside(root, data_roots)
-    require(path != root and path.is_relative_to(root), "秘密slotが固定root外です")
+    root_key, path_key = path_identity(root), path_identity(path)
+    require(path_key != root_key and path_key.is_relative_to(root_key), "秘密slotが固定root外です")
     from .contracts import absolute_path
     absolute_path(str(path))
     if os.name == "nt":
@@ -46,7 +48,7 @@ def private_file(root, path, *, data_roots):
                 current /= name
                 handles.append(native.relative(handles[-1], name, directory=True))
                 native.metadata(handles[-1], directory=True)
-                if current == root or current.is_relative_to(root):
+                if path_identity(current).is_relative_to(root_key):
                     native.private(handles[-1])
                     private.append(handles[-1])
             handles.append(native.relative(handles[-1], path.name))
@@ -68,17 +70,17 @@ def private_file(root, path, *, data_roots):
                 native.close_handle(handle)
     else:
         require(sys.platform == "darwin", "秘密slotはWindows/macOSだけを扱います")
-        handles, private = [], []
+        handles, parents = [], []
         try:
             handles.append(os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY))
             current = Path(path.anchor)
             for name in path.parent.parts[1:]:
                 current /= name
                 handles.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=handles[-1]))
-                if current == root or current.is_relative_to(root):
-                    info = os.fstat(handles[-1])
+                info = os.fstat(handles[-1])
+                parents.append((current, handles[-1], (info.st_dev, info.st_ino)))
+                if path_identity(current).is_relative_to(root_key):
                     _mac_private(current, info, True)
-                    private.append((current, handles[-1], (info.st_dev, info.st_ino)))
             handles.append(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=handles[-1]))
             before = os.fstat(handles[-1])
             unchanged = lambda info: all(getattr(info, name) == getattr(before, name) for name in
@@ -89,14 +91,19 @@ def private_file(root, path, *, data_roots):
             raw = os.read(handles[-1], 65537)
             require(len(raw) == before.st_size and unchanged(os.fstat(handles[-1])),
                     "秘密slotが読取中に変更されました")
+            def check_paths():
+                require(unchanged(os.stat(path, follow_symlinks=False)) and unchanged(os.fstat(handles[-1])),
+                        "保持中に秘密slotが変更されました")
+                _mac_private(path, os.fstat(handles[-1]), False)
+                for name, handle, identity in parents:
+                    info, held = os.stat(name, follow_symlinks=False), os.fstat(handle)
+                    require((info.st_dev, info.st_ino) == identity == (held.st_dev, held.st_ino),
+                            "秘密slotの親が変更されました")
+                    if path_identity(name).is_relative_to(root_key):
+                        _mac_private(name, held, True)
+            check_paths()
             yield raw
-            require(unchanged(os.stat(path, follow_symlinks=False)) and unchanged(os.fstat(handles[-1])),
-                    "保持中に秘密slotが変更されました")
-            _mac_private(path, before, False)
-            for name, handle, identity in private:
-                info = os.stat(name, follow_symlinks=False)
-                require((info.st_dev, info.st_ino) == identity, "秘密slotの親が変更されました")
-                _mac_private(name, os.fstat(handle), True)
+            check_paths()
         finally:
             for handle in reversed(handles):
                 os.close(handle)
@@ -133,7 +140,7 @@ def credentials(settings, passfile, *, data_roots):
     """Dataの秘密slotと単一対象passfileを同時保持する。秘密本文を呼出元へ返さない。"""
     validate_connection(settings["connection"])
     root, secret, passfile = Path(settings["secretRoot"]), Path(settings["secretFile"]), Path(passfile)
-    require(passfile != secret, "secretとpassfileは別slotが必要です")
+    require(path_identity(passfile) != path_identity(secret), "secretとpassfileは別slotが必要です")
     with ExitStack() as stack:
         raw = stack.enter_context(private_file(root, secret, data_roots=data_roots))
         password_file = stack.enter_context(private_file(root, passfile, data_roots=data_roots))
@@ -179,10 +186,11 @@ def approved_launch_inputs(root, context, observed, descriptor_raw, **approval):
     from .build_inputs import digest
     from .contracts import absolute_path
     from .mod_control_wire import decode_descriptor
-    from .runtime_bundle import regular_bytes, validate_bundle_managed_launch, verify_bundle
+    from .runtime_bundle import regular_bytes, _validate_verified_managed_launch, verify_bundle
+    root = root.absolute()
     manifest = verify_bundle(root)
     require(manifest["schemaVersion"] == 3, "PG固定bundleが必要です")
-    validate_bundle_managed_launch(root, context, observed)
+    _validate_verified_managed_launch(root, context, observed, manifest)
     descriptor = decode_descriptor(descriptor_raw)
     require(descriptor["version"] == 2 and descriptor["artifactId"] == manifest["artifactId"]
             and descriptor["runtimeManifestHash"] == digest(regular_bytes(root / "runtime.json"))

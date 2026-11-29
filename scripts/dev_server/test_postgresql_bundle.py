@@ -133,6 +133,14 @@ class PostgresqlBundleTests(unittest.TestCase):
                      profile["mainClass"], *profile["args"]]
         actual["auxiliaryFiles"]["java.args"] = _managed_argfile(arguments, "utf-8")
         validate_bundle_managed_launch(bundle, context, actual)
+        from .postgresql_secrets import approved_launch_inputs
+        from .test_postgresql_context import settings_fixture
+        # exact候補の実検証後、別descriptorを拒否するまでに全体検証を繰り返さない。
+        with patch("dev_server.runtime_bundle.verify_bundle", wraps=verify_bundle) as verify:
+            with self.assertRaisesRegex(ContractError, "起動bundle/descriptor"):
+                with approved_launch_inputs(bundle, context, actual, canonical(settings_fixture()[0])):
+                    self.fail("別descriptorを受け付けました")
+            verify.assert_called_once_with(bundle.absolute())
         with self.assertRaisesRegex(ContractError, "start gate"):
             launch_command(bundle, "server", Path(context["run"]))
         wrong = deepcopy(profile)

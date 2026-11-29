@@ -5,7 +5,7 @@ import re
 import uuid
 
 from .build_inputs import digest
-from .contracts import ContractError, absolute_path
+from .contracts import ContractError, absolute_path, path_identity
 
 
 def require(condition, message):
@@ -37,7 +37,7 @@ def validate_binding(value):
     identifier(value["connectionReference"])
     for name in ("deploymentUuid", "databaseUuid", "worldUuid", "generation"):
         canonical_uuid(value[name])
-    world, ownership = (absolute_path(value[name]) for name in ("worldRoot", "ownershipDirectory"))
+    world, ownership = (path_identity(value[name]) for name in ("worldRoot", "ownershipDirectory"))
     require(type(world) is type(ownership) and not world.is_relative_to(ownership)
             and not ownership.is_relative_to(world), "worldと所有境界を分離してください")
     for name in ("worldIdentity", "ownershipIdentity"):
@@ -75,9 +75,9 @@ def validate_connection(value):
 
 def require_outside(path, data_roots):
     """管理root/bundle/snapshot等の指定rootと包含関係のない絶対pathだけを許可する。"""
-    parsed = absolute_path(str(path))
+    parsed = path_identity(path)
     for root in data_roots:
-        root = absolute_path(str(root))
+        root = path_identity(root)
         require(type(parsed) is type(root) and not parsed.is_relative_to(root) and not root.is_relative_to(parsed),
                 "秘密・固定設定の領域をデータrootから分離してください")
 
@@ -109,7 +109,7 @@ def approve_settings(raw, expected_sha256, *, binding, connection, data_roots):
     for name in ("allocationRequestSha256", "capacityConfirmationSha256"):
         require(type(value[name]) is str and re.fullmatch(r"[0-9a-f]{64}", value[name]) is not None,
                 "割当・容量確認参照が不正です")
-    secret_root, secret_file = (absolute_path(value[name]) for name in ("secretRoot", "secretFile"))
+    secret_root, secret_file = (path_identity(value[name]) for name in ("secretRoot", "secretFile"))
     require(secret_file != secret_root and secret_file.is_relative_to(secret_root), "秘密slotが固定root外です")
     require_outside(secret_root, [*data_roots, value["binding"]["worldRoot"], value["shop"]["root"]])
     return deepcopy(value)
@@ -126,8 +126,8 @@ def validate_descriptor_database(descriptor):
     validate_binding(binding)
     require(binding["generation"] == descriptor["generationId"] and binding["worldRoot"] == descriptor["worldRoot"],
             "descriptorのPG world/generationが一致しません")
-    root = absolute_path(descriptor["managementRoot"])
-    owner = absolute_path(binding["ownershipDirectory"])
+    root = path_identity(descriptor["managementRoot"])
+    owner = path_identity(binding["ownershipDirectory"])
     require(not owner.is_relative_to(root / "instances") and not owner.is_relative_to(root / "snapshots"),
             "所有境界をgeneration/snapshotの外へ固定してください")
 

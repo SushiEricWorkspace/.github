@@ -29,7 +29,13 @@ PGの`freeze --managed-profile PROFILE`はv2だけを`launch/managed-postgresql-
 
 M用の`approved_launch_inputs(root, context, observed, descriptor_raw, **approval)`は上記引数を受け、先に固定PG bundle/exact profileを検証する。artifact/runtime hash、descriptor原文hash、instance/generation/startNonce、generation root、postgresSettings slotを同じ承認へ結ぶ。読取scopeの成功をDB接続・start gateの許可へ読み替えない。
 
-Windowsは既存の相対handle読取と保護DACL検査を再利用し、rootからfileまで本人所有・単一有効ALLOW全アクセスを要求する。INHERIT_ONLY、reparse、hardlinkを拒否し、祖先handleを保持して書込み/renameを拒否する。macOSは祖先をno-followで開き、root以下を本人所有0700/0600・拡張ACLなしとし、読取前後とscope終了時の実体を照合する。OS制約・読取エラーは継続せず伝播する。
+分離判定はcontractsのNFC/casefold方針を共用し、大小文字・Unicode別表記も同じ領域として扱う。DTOの元文字列と承認hashは書き換えず、実体identity照合とは区別する。
+
+Windowsは既存の相対handle読取と保護DACL検査を再利用し、rootからfileまで本人所有・単一有効ALLOW全アクセスを要求する。INHERIT_ONLY、reparse、hardlinkを拒否し、祖先handleを保持して書込み/renameを拒否する。macOSは祖先をno-followで開き、root以下を本人所有0700/0600・拡張ACLなしとする。読取完了後のyield前とscope終了時に、fileパス・全祖先と保持fdの実体を照合する。OS制約・読取エラーは継続せず伝播する。
+
+macOSの照合は検査時点の一致を示し、保持fdだけでpathnameのrenameを禁止するものではない。後続がpathnameを再openする場合、検証済みfdの利用又は利用時の実体照合が必要になる。S2のscope成功だけで接続を許可せず、S3/S4/#54の実利用境界で固定Data reader等へ接続し受け入れる。
+
+M受付は同じ処理内で直前に検証したmanifestをexact候補の照合へ渡し、bundle全体の検証を重複させない。公開のvalidate_bundle_managed_launch単独呼出しは従来どおり全体を検証し、戻り値も変更しない。
 
 ## 後続の実行境界と検証の限界
 

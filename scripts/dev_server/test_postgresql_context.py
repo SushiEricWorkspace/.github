@@ -8,7 +8,7 @@ import unittest
 from .build_inputs import canonical, digest
 from .contracts import ContractError
 from .mod_control_wire import decode_descriptor, correlate_grant, correlate_grant_v2, correlate_grant_v3, correlate_binding_v3
-from .postgresql_context import approve_context, require_same_world, validate_connection, validate_libpq_request
+from .postgresql_context import approve_context, require_same_world, require_outside, validate_binding, validate_connection, validate_libpq_request
 from .runtime_bundle import validate_managed_launch
 from .test_managed_profile import fixture, observed
 
@@ -53,6 +53,39 @@ def pg_profile(system="Windows"):
 
 
 class PostgresqlContextTests(unittest.TestCase):
+    def test_case_and_unicode_aliases_cannot_bypass_root_or_world_separation(self):
+        for base, alias in (("/managed-fixture", "/MANAGED-FIXTURE"), ("/café", "/cafe\u0301")):
+            for secret, data in ((alias + "/secrets", base), (alias, base + "/snapshots"), (alias, base)):
+                with self.subTest(secret=secret, data=data), self.assertRaises(ContractError):
+                    require_outside(secret, [data])
+            require_outside(alias + "-other/secrets", [base])
+            for owner in (alias + "/world/lock", alias, alias + "/world"):
+                binding = deepcopy(settings_fixture("Darwin")[1]["binding"])
+                binding.update(worldRoot=base + "/world", ownershipDirectory=owner)
+                with self.subTest(owner=owner), self.assertRaises(ContractError):
+                    validate_binding(binding)
+
+    def test_darwin_approval_rejects_case_and_unicode_root_ownership_aliases(self):
+        for base, alias in (("/managed-fixture", "/MANAGED-FIXTURE"), ("/café", "/cafe\u0301")):
+            descriptor, settings = settings_fixture("Darwin")
+            old = descriptor["managementRoot"]
+            descriptor["managementRoot"] = base
+            descriptor["endpoint"]["address"] = descriptor["endpoint"]["address"].replace(old, base)
+            for field in ("worldRoot", "shopDirectory"):
+                descriptor[field] = descriptor[field].replace(old, base)
+            descriptor["database"]["worldRoot"] = descriptor["worldRoot"]
+            descriptor["database"]["ownershipDirectory"] = base + "/ownership"
+            settings["binding"] = deepcopy(descriptor["database"])
+            settings["shop"]["root"] = descriptor["shopDirectory"]
+            settings.update(secretRoot=alias + "/secrets", secretFile=alias + "/secrets/password")
+            with self.subTest(base=base), self.assertRaises(ContractError):
+                approval(descriptor, settings)
+            for directory in ("snapshots", "instances"):
+                changed = deepcopy(descriptor)
+                changed["database"]["ownershipDirectory"] = alias + "/" + directory + "/owner"
+                with self.subTest(base=base, directory=directory), self.assertRaises(ContractError):
+                    decode_descriptor(canonical(changed))
+
     def test_fixed_mod_descriptor_and_pre_grant_both_platforms(self):
         value = vectors()
         for session in value["sessions"]:

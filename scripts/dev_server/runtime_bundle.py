@@ -279,6 +279,11 @@ def validate_bundle_managed_launch(root: Path, context: dict, observed: dict) ->
     """
     root = root.absolute()
     manifest = verify_bundle(root)
+    _validate_verified_managed_launch(root, context, observed, manifest)
+
+
+def _validate_verified_managed_launch(root, context, observed, manifest):
+    """同じ承認処理で直前に検証したbundleのmanifestを再利用する。"""
     candidate_path = _POSTGRESQL_CANDIDATE if manifest["schemaVersion"] == 3 else _MANAGED_CANDIDATE
     entries = [entry for entry in manifest["files"] if entry["path"] == candidate_path]
     _require(len(entries) == 1, "managed candidate: bundleに候補がありません")
