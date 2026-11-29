@@ -135,7 +135,7 @@ class PostgresqlAllocation:
                 with self.backend.initialize(request, metadata, capacity_sha256, journal, deadline=deadline) as data:
                     storage.write(journal / "data.json", canonical(data))
                     after = self.backend.observe(request, deadline=deadline)
-                    require(all(created[name] == after[name] for name in ("oid", "name", "owner", "tablespace")),
+                    require(all(created[name] == after[name] for name in ("oid", "name", "owner", "tablespace", "cluster")),
                             "割当DBの生成識別/所有者が変わっています")
                     require(after["runtimeConnect"] is False, "ゲームroleのCONNECTが開いています")
                     self._capacity(capacity_raw, capacity_sha256, metadata, approval)
@@ -151,8 +151,19 @@ class PostgresqlAllocation:
                             (canonical(dict(receiptSha256=digest(raw), journal=str(journal))).decode(), operation))
                     # 呼出元への返却前に、耐久記録と同じbytesだけを採用する。
                     require(regular_bytes(journal / "receipt.json") == raw, "割当receiptのreadbackが一致しません")
+                    self.backend.check_session(request)
+                    require(time.monotonic() < deadline, "割当期限を超過しました")
                     yield json.loads(raw)
+                    self.backend.check_session(request)
                 require(regular_bytes(journal / "receipt.json") == raw, "保持中に割当receiptが変更されました")
+                require(time.monotonic() < deadline, "割当期限を超過しました")
+                self.backend.verify_placement(approval["placements"], deadline=deadline)
+                final = self.backend.observe(request, deadline=deadline)
+                require(all(after[name] == final[name] for name in ("oid", "name", "owner", "tablespace", "cluster")),
+                        "scope終了時に割当DBの生成識別/所有者が変わっています")
+                require(final["runtimeConnect"] is False, "scope終了時にゲームroleのCONNECTが開いています")
+                self._capacity(capacity_raw, capacity_sha256, metadata, approval)
+                require(time.monotonic() < deadline, "割当期限を超過しました")
                 with self.registry.transaction() as connection:
                     self._row(connection, token, row)
                     recorded = self._operation(connection, operation, fingerprint, "ALLOCATED", token, {cluster, database, generation})

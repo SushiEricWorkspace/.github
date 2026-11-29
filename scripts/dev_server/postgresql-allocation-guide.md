@@ -21,7 +21,7 @@ worldRootは当該instanceの新generation/worldに固定する。NEW_GAMEは未
 1. 独立profile/role/artifact、秘密領域、親PG*環境、容量確認を検査する。管理root・world・所有境界はcallerが保護対象リストを省略しても受付側で追加する。
 2. 短いRegistry transactionで元lease/epoch/generation/run/artifactを採取し、既存runtime_operations/reservationsへ操作・cluster・DB・新generationを予約する。既存操作/target予約は再実行しない。
 3. transaction外で元request/容量原文/予約を耐久記録する。容量を再確認し、PGが報告するdata_directory/system_identifier、実WALと既定DB volumeを照合する。
-4. 未使用DB、role属性/所有role membership、gameの他DB接続遮断を確認。限定CREATEDB allocatorは、承認ownerへSET ROLEでき、pg_defaultのCREATE権限を事前に持つ必要がある。ownerは限定NOLOGIN、maintenance/gameは非superuser・CREATEDB/CREATEROLE/replication/bypassrlsなし。gameは所有role/maintenance/強権roleへ切り替えられないことを確認する。
+4. 未使用DB、role属性/所有role membership、gameの他DB接続遮断を確認。接続可能なtemplate DBも検査対象とする。限定CREATEDB allocatorは、承認ownerへSET ROLEでき、pg_defaultのCREATE権限を事前に持つ必要がある。ownerは限定NOLOGIN、maintenance/gameは非superuser・CREATEDB/CREATEROLE/replication/bypassrlsなし。gameは所有role/maintenance/強権roleへ切り替えられないことを確認する。
 5. template0/pg_defaultへALLOW_CONNECTIONS=falseで作成。所有roleとしてPUBLICの全DB権限をrevokeし、maintenanceだけへCONNECTを付与してから接続を有効化する。public schema/default privilegeも閉じる。operational roleの作成や秘密生成を代行しない。
 6. 下記の用途別公開Data処理を行う。DB名/OID/owner/tablespace/clusterと容量を前後照合する。
 7. Data結果・容量参照・用途・元要求・新generation・元tokenをreceipt.jsonへ耐久記録。Registry正本を再照合してreceipt hashを同じ操作へ記録し、元bytesをreadbackしてから返す。active generation/Ready/start gateは変更しない。
@@ -40,7 +40,9 @@ restore_settingsは公開PostgresRestoreSettingsの固定値をそのまま使�
 
 bundleへ固定したPostgresAllocationSession.javaは公開RestoreHost.approve/openだけを呼ぶ。返却Data receiptの原文参照を保持し、Pythonのallocate scope全体で同じJava本人のData session/OS所有lockを維持する。Flyway/migrate/baseline/repair、空検証SQLの複製、媒体copy/pg_restore/adoptをこの入口へ追加しない。
 
-正常scope終了時に同sessionをcloseする。RegistryはCLOSED_RETAINED、DB/新generation予約は保持する。同じtargetは新操作・同IDのいずれでも再使用しない。receiptのALLOCATED_EMPTYは観測した割当結果であり、現在もsessionがopenである証明やstart許可ではない。媒体なしのadoptは明示未対応で拒否する。S5/#54はこの寿命内へ媒体/検証/adoptを接続する必要がある。
+receipt読取直後・DB/容量/記録I/O後の返却直前・scopeから戻った時点で同じprocessの終了を検査する。これはscope全体の生存証明ではない。S5/#54の作用は同一sessionへ接続して失効を監督する必要があり、poll成功だけで任意の外部媒体作用を許可しない。
+
+正常scope終了時に同sessionをcloseし、DB生成識別/owner/cluster・CONNECT遮断・配置・容量・操作期限を再照合してからRegistryを完了する。RegistryはCLOSED_RETAINED、DB/新generation予約は保持する。同じtargetは新操作・同IDのいずれでも再使用しない。receiptのALLOCATED_EMPTYは観測した割当結果であり、現在もsessionがopenである証明やstart許可ではない。媒体なしのadoptは明示未対応で拒否する。S5/#54はこの寿命内へ媒体/検証/adoptを接続する必要がある。
 
 ## 証跡・失敗と検証範囲
 

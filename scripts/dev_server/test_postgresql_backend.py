@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 import os
+import io
 from pathlib import Path
 import subprocess
 import time
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from .contracts import ContractError
-from .build_inputs import digest
+from .build_inputs import canonical, digest
 from .postgresql_backend import PostgresqlBackend, child_environment
 from .test_postgresql_context import settings_fixture
 
@@ -114,6 +115,37 @@ class BackendTests(unittest.TestCase):
             with self.assertRaises(ContractError) as failure:
                 self.backend._sql("maintenance", "SELECT 1;", deadline=time.monotonic() + 5)
             self.assertNotIn("fixture-secret", str(failure.exception))
+
+    def test_connectable_template_is_included_in_other_database_check(self):
+        def query(role, statement, **kwargs):
+            self.assertIn("WHERE datallowconn", statement)
+            self.assertNotIn("NOT datistemplate", statement)
+            return canonical(dict(absent=True, adminSafe=True, ownerSafe=True, maintenanceSafe=True,
+                                  runtimeSafe=True, runtimeIsolated=False)).decode()
+        self.backend._sql = query
+        with self.assertRaisesRegex(ContractError, "他DB"):
+            self.backend.before_create(self.request, deadline=time.monotonic() + 5)
+
+    def test_receipt_from_already_exited_restore_process_is_not_yielded(self):
+        @contextmanager
+        def held(*args, **kwargs): yield
+        request = dict(self.request, purpose="RESTORE_EMPTY", operationId="fixture-op", snapshotSha256="c" * 64)
+        binding = dict(worldUuid="fixture")
+        receipt = dict(purpose="RESTORE_EMPTY", snapshotSha256=request["snapshotSha256"], operationId=request["operationId"],
+                       requestSha256="b" * 64, capacityConfirmationSha256="d" * 64, binding=binding)
+        self.backend.restore_settings = dict(target=dict(allocationOperationId=request["operationId"],
+            allocationRequestSha256="b" * 64, capacityConfirmationSha256="d" * 64, binding=binding))
+        self.backend.java, self.backend.classpath = Path("java"), [Path("host.jar")]
+        self.backend.session_source = Path("session.java")
+        process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(canonical(receipt) + b"\n"))
+        process.poll.return_value = process.wait.return_value = 3
+        with patch("dev_server.postgresql_backend.storage.write"), \
+             patch("dev_server.postgresql_backend.private_file", held), \
+             patch("dev_server.postgresql_backend.subprocess.Popen", return_value=process):
+            with self.assertRaisesRegex(ContractError, "session"):
+                with self.backend._restore(request, dict(requestSha256="b" * 64), "d" * 64, deadline=time.monotonic() + 5):
+                    self.fail("終了済みprocessのreceiptを引き渡しました")
+        self.assertGreaterEqual(process.poll.call_count, 1)
 
 
 if __name__ == "__main__":

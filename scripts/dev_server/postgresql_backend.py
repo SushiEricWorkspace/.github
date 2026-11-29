@@ -208,7 +208,7 @@ class PostgresqlBackend:
              AND NOT pg_has_role('{runtime}','{owner}','MEMBER') AND NOT pg_has_role('{runtime}','{maintenance}','MEMBER')
              AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE pg_has_role('{runtime}',oid,'MEMBER')
                 AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)),
-          'runtimeIsolated',NOT EXISTS(SELECT 1 FROM pg_database WHERE NOT datistemplate AND datallowconn
+          'runtimeIsolated',NOT EXISTS(SELECT 1 FROM pg_database WHERE datallowconn
              AND has_database_privilege('{runtime}',oid,'CONNECT')));"""
         observed = json.loads(self._sql("admin", query, deadline=deadline))
         require(all(observed.get(name) is True for name in ("absent", "adminSafe", "ownerSafe", "maintenanceSafe", "runtimeSafe", "runtimeIsolated")),
@@ -285,6 +285,11 @@ class PostgresqlBackend:
         self._sql("admin", f'SET ROLE "{owner}"; REVOKE CONNECT ON DATABASE "{db}" FROM "{maintenance}";', deadline=deadline)
         yield dict(purpose="NEW_GAME", prepare=prepared, status=initialized["status"])
 
+    def check_session(self, request):
+        """receiptの受渡し時点で同じRestore processが終了していないことを確認する。"""
+        if request["purpose"] == "RESTORE_EMPTY":
+            require(self._restore_process.poll() is None, "RestoreHostのsessionは既に終了しています")
+
     @contextmanager
     def _restore(self, request, metadata, capacity_hash, *, deadline):
         settings = self.restore_settings
@@ -301,6 +306,7 @@ class PostgresqlBackend:
         with private_file(self.settings_root, path, data_roots=self.data_roots):
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=env, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            self._restore_process = process
             result = Queue()
             def read():
                 try: result.put(process.stdout.readline(1048578))
@@ -317,6 +323,7 @@ class PostgresqlBackend:
                         and receipt["requestSha256"] == metadata["requestSha256"]
                         and receipt["capacityConfirmationSha256"] == capacity_hash
                         and receipt["binding"] == target["binding"], "RestoreHostのreceiptが一致しません")
+                self.check_session(request)
                 yield receipt
                 process.stdin.write(b"close\n")
                 process.stdin.flush()

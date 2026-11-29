@@ -1,11 +1,12 @@
 """実Registryと失敗注入backendで割当予約・前後照合・不明時保持を検証する。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from pathlib import Path
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 from .build_inputs import canonical, digest
 from .contracts import ContractError
@@ -35,7 +36,10 @@ class FakeBackend:
         self.step("create")
     def observe(self, request, **kwargs):
         self.step("observe")
-        return dict(oid=42, name=request["databaseName"], owner=request["ownerRole"], tablespace=1663, runtimeConnect=False)
+        return dict(oid=42, name=request["databaseName"], owner=request["ownerRole"], tablespace=1663, cluster="fixture", runtimeConnect=False)
+    def check_session(self, request):
+        if request["purpose"] == "RESTORE_EMPTY" and not self.active:
+            raise ContractError("session終了fixture")
     @contextmanager
     def initialize(self, request, *args, **kwargs):
         self.step("initialize")
@@ -227,6 +231,60 @@ class AllocationTests(RegistryFixture, unittest.TestCase):
                 path.write_bytes(b"{}")
         self.assertEqual("RECOVERY_REQUIRED", self.recorded()[0]["status"])
         self.assertEqual(3, len(self.recorded()[1]))
+
+    def assert_scope_failure(self, purpose, change, message):
+        with ExitStack() as stack, self.assertRaisesRegex(ContractError, message):
+            with self.allocate(purpose=purpose):
+                if change in ("oid", "runtimeConnect", "cluster"):
+                    original = self.backend.observe
+                    def observe(*args, **kwargs):
+                        value = original(*args, **kwargs)
+                        value[change] = True if change == "runtimeConnect" else "changed"
+                        return value
+                    self.backend.observe = observe
+                elif change == "capacity":
+                    for volume in self.live.values(): volume.update(freeBytes=0, usedBytes=1000)
+                elif change == "placement":
+                    self.backend.fault = lambda stage: (_ for _ in ()).throw(ContractError("配置変更fixture")) if stage == "placement" else None
+                elif change == "deadline":
+                    stack.enter_context(patch("dev_server.postgresql_allocation.time.monotonic", return_value=time.monotonic() + 60))
+                else:
+                    stack.enter_context(patch("dev_server.postgresql_allocation.time.time", return_value=time.time() + 120))
+        operation, reservations, row = self.recorded()
+        self.assertEqual("RECOVERY_REQUIRED", operation["status"])
+        self.assertEqual(3, len(reservations))
+        self.assertEqual(1, row["pending"])
+
+    def test_new_game_scope_exit_oid_changed(self): self.assert_scope_failure("NEW_GAME", "oid", "生成識別")
+    def test_restore_scope_exit_oid_changed(self): self.assert_scope_failure("RESTORE_EMPTY", "oid", "生成識別")
+    def test_new_game_scope_exit_connect_opened(self): self.assert_scope_failure("NEW_GAME", "runtimeConnect", "CONNECT")
+    def test_restore_scope_exit_connect_opened(self): self.assert_scope_failure("RESTORE_EMPTY", "runtimeConnect", "CONNECT")
+    def test_new_game_scope_exit_capacity_drop(self): self.assert_scope_failure("NEW_GAME", "capacity", "空き容量")
+    def test_restore_scope_exit_capacity_drop(self): self.assert_scope_failure("RESTORE_EMPTY", "capacity", "空き容量")
+    def test_new_game_scope_exit_deadline(self): self.assert_scope_failure("NEW_GAME", "deadline", "期限")
+    def test_restore_scope_exit_deadline(self): self.assert_scope_failure("RESTORE_EMPTY", "deadline", "期限")
+    def test_new_game_scope_exit_capacity_expired(self): self.assert_scope_failure("NEW_GAME", "expiry", "期限")
+    def test_restore_scope_exit_capacity_expired(self): self.assert_scope_failure("RESTORE_EMPTY", "expiry", "期限")
+    def test_scope_exit_cluster_changed(self): self.assert_scope_failure("NEW_GAME", "cluster", "生成識別")
+    def test_scope_exit_placement_changed(self): self.assert_scope_failure("RESTORE_EMPTY", "placement", "配置変更")
+
+    def assert_session_dies_before_publication(self, stage):
+        if stage == "observe":
+            self.backend.fault = lambda name: setattr(self.backend, "active", False) if name == "observe" else None
+        else:
+            original = self.control._capacity
+            def capacity(*args):
+                result = original(*args)
+                if self.backend.active: self.backend.active = False
+                return result
+            self.control._capacity = capacity
+        with self.assertRaisesRegex(ContractError, "session"):
+            with self.allocate(purpose="RESTORE_EMPTY"): self.fail("終了済みsessionのreceiptを公開しました")
+        self.assertEqual("RECOVERY_REQUIRED", self.recorded()[0]["status"])
+        self.assertEqual(3, len(self.recorded()[1]))
+
+    def test_restore_dies_during_observation_before_publication(self): self.assert_session_dies_before_publication("observe")
+    def test_restore_dies_during_capacity_before_publication(self): self.assert_session_dies_before_publication("capacity")
 
 
 if __name__ == "__main__":

@@ -205,6 +205,17 @@ def run(args):
         approval = dict(host_reference="fixture_host", cluster_reference="fixture_cluster", placements=placements,
                         confirmed_by="fixture-operator", concurrency=concurrency, maximum_age_ms=600000)
         cap_raw = canonical(capacity)
+        try:
+            backend.before_create(request, deadline=time.monotonic() + 30)
+        except ValueError:
+            if bootstrap("SELECT has_database_privilege('allocation_game','template1','CONNECT');") != "t":
+                raise RuntimeError("template DB負例の前提が成立していません")
+            if bootstrap("SELECT count(*) FROM pg_database WHERE datname='allocation_new';") != "0":
+                raise RuntimeError("template DB拒否時にtargetを作成しました")
+            result_record["connectableTemplateRejectedBeforeCreate"] = True
+        else:
+            raise RuntimeError("接続可能template DBを拒否しませんでした")
+        bootstrap("REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;")
         with control.allocate(token, raw, cap_raw, digest(cap_raw), capacity_approval=approval, deadline=time.monotonic() + 120) as receipt:
             if receipt["data"]["status"]["state"]["phase"]["type"] != "new_game": raise RuntimeError("新規初回記録がありません")
             result_record["newGame"] = receipt
@@ -227,7 +238,8 @@ def run(args):
         if denied.returncode == 0: raise RuntimeError("game roleにDDL権限があります")
         bootstrap("REVOKE CONNECT ON DATABASE allocation_new FROM allocation_game;")
         result_record["gameDdlRejected"] = True
-        result_record["otherDbConnectRejected"] = bootstrap("SELECT NOT has_database_privilege('allocation_game','postgres','CONNECT');") == "t"
+        result_record["otherDbConnectRejected"] = bootstrap("SELECT NOT EXISTS(SELECT 1 FROM pg_database WHERE datallowconn AND has_database_privilege('allocation_game',oid,'CONNECT'));") == "t"
+        if not result_record["otherDbConnectRejected"]: raise RuntimeError("templateを含む他DB CONNECTが開いています")
         source_shop = Path(request["worldRoot"]).parent / "shop_data"
         source_shop.mkdir()
         make_private(source_shop, directory=True)
