@@ -105,6 +105,11 @@ class PostgresqlBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "限定Host"):
             host_adapter_command(bundle)
         self.assertFalse(run.exists())
+        source = bundle / "adapter/PostgresAllocationSession.java"
+        expected = Path(__file__).with_name("PostgresAllocationSession.java").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(expected, source.read_bytes())
+        self.assertIn(dict(kind="regular", path="adapter/PostgresAllocationSession.java", size=len(expected), sha256=digest(expected)),
+                      manifest["files"])
         from .offline_controller_bundle import offline_controller_command, offline_worker_command, offline_ready_command
         from .database_proxy_bundle import proxy_command
         for command in (offline_controller_command, offline_worker_command, offline_ready_command, proxy_command):

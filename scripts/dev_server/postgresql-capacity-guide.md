@@ -1,0 +1,27 @@
+# PG容量確認（S3の独立部分）
+
+DESIGN §14の運用確認を`postgresql_capacity.verify_capacity`へ結ぶ。管理root/gametest-privateの既存quota/reserveはPG data/WALを測定せず、このAPIの代わりにならない。容量の既定値、自動quota/予約、削除は追加しない。
+
+## 記録と独立承認
+
+format 1のUTF-8 JSONを元bytesの承認SHA-256と照合する。用途NEW_GAME/RESTORE_EMPTY、operation UUID、元request hash、deployment/database/world/新generationの4 UUIDを固定し、RESTORE_EMPTYだけがsnapshot hashを持つ。
+
+運用者の独立入力にはhostReference/clusterReference、PG data/WAL/対象DBそれぞれの物理pathとdevice、confirmedBy、並行操作の確認、現在時刻と最大経過時間を要求する。記録のmeasuredAtMs/expiresAtMsはUTC epochミリ秒。最大経過時間、port、実配置、余裕量を推測で埋めない。
+
+volumesは同hostの実deviceごとに一件とし、同じvolumeにdata/WAL/DBがある場合は必要量を合算する。各volumeはtotalBytes/usedBytes/freeBytesの測定と、dataBytes/databaseBytes/indexBytes/restoreWalBytes/runtimeWalBytes/concurrentBytes/marginBytesの非負整数を持つ。配置されない用途の必要量を別volumeに計上できない。旧DB・失敗DBを含む現在の使用量の確認を必須とし、estimateMethodはexpanded-database-index-walに限定する。圧縮dump size専用の見積方式は受け付けない。見積根拠は運用者の確認であり、数値の意味を自動的に証明する機能ではない。
+
+並行操作は運用者による直列化（serialized）又は全操作込みの余裕（included）と確認参照を独立に固定する。後者は各volumeのconcurrentBytesを正にする。これはPG lock取得や自動容量予約の実装ではなく、直列化/監視の実行は割当・媒体callerの責務である。
+
+## 検査と実作用の境界
+
+verify_capacityは記録と独立入力を照合し、各物理pathの現在のdevice/使用量/空きをmeasure_volumeで再測定する。記録時と現在の双方が合算必要量を満たす必要がある。古い/期限切れ/未来の記録、別操作・別volume・測定欠落・値不明・容量不足は例外とする。成功時は承認した元bytesのhashだけを返し、引数や記録を変更しない。
+
+measure_volumeはPython標準のstat/disk_usageと既存plain_pathを使い、通常directory・非リンク・読取前後の実体一致を検査する。同hostのdevice観測であり、PG側のdata/WAL/tablespaceの配置照合、DB生成識別、接続・権限検査を代替しない。割当直前と媒体実行直前のcallerが、PGの実配置と同じ正本へ照合して使う必要がある。必要量の将来の無枯渇保証でもない。
+
+この関数自体はDBを作成・接続・変更せず、receiptやReady/start許可を発行しない。[用途別割当入口](postgresql-allocation-guide.md)が元bytesの保存・Registry前後照合・割当receiptへの結束を行う。snapshot由来restore/reset/templateやPG起動の公開拒否は維持する。
+
+## 固定Data APIの接続確認
+
+固定Data 0.4.0のNEW_GAMEは公開PostgresNewGameCli/Hostを持つが、DB作成とACL設定は運用側の責務である。RESTORE_EMPTYの公開入口PostgresRestoreHostは、approveで検証済みsnapshotを要求し、openからadoptまで同じsession/OS lockを保持する。媒体非依存のPostgresMaintenance.restoreEmptyはinternalである。
+
+メイン決定に従い、固定Data 0.4.0の公開APIだけを使う。NEW_GAMEは公開CLIのprepare→initialize、RESTORE_EMPTYは公開RestoreHostのapprove/openと同一sessionの保持へ接続する。内部API呼出し・catalog検証の複製・架空snapshotによる迂回は実装しない。容量単体の成功と、専用PG・正式Hostによる実受入を区別する。
