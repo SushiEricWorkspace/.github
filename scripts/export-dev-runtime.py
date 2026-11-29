@@ -22,7 +22,9 @@ def main():
     bundle = freeze(args.recipe, args.source_lock, args.store, managed_profile_path=args.managed_profile)
     receipt = write_receipt(args.source_lock, bundle)
     print(json.dumps({"artifactId": receipt["artifactId"], "bundle": receipt["bundle"],
-                      "managedCandidate": str(bundle / _MANAGED_CANDIDATE) if args.managed_profile else None,
+                      "managedCandidate": str(bundle / ("launch/managed-postgresql-candidate.json"
+                          if json.loads((bundle / "runtime.json").read_bytes())["schemaVersion"] == 3
+                          else _MANAGED_CANDIDATE)) if args.managed_profile else None,
                       "managedCandidateReason": "未承認候補" if args.managed_profile else "--managed-profile未指定"},
                      ensure_ascii=False))
 

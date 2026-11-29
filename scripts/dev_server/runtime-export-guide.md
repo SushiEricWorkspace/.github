@@ -55,7 +55,7 @@ Managerを登録したtaskは正式版経路の対象外です。Coreソース�
 
 `prepare --release-input-lock PATH`で保存した入力は`freeze --prepared-id ID`へ引き継ぎます。
 旧runtime v1/v2のfreezeには独立供給の`--managed-profile`が必要です。
-PG正式版の段階freezeは`--managed-profile`なしで実行し、旧managed候補を指定した場合は拒否します。
+PG正式版の段階freezeは`--managed-profile`なしでも実行できます。S2以降は固定Modのv2候補も指定でき、旧v1候補は拒否します（[PG承認契約](postgresql-context-guide.md)）。
 PG入力では6件のpublicationsに加えて管理側の`postgresqlCoreModule`を指定します（[欄の契約](postgresql-bundle-guide.md)）。
 
 ```text
@@ -169,7 +169,7 @@ Windowsでの結果はmacOS 15の運用適合・停電耐久性の証明では�
 
 ## M/serverの明示候補
 
-この節は旧runtime v1/v2用です。PG版では上記の正式版手順を使い、候補を渡しません。
+この節は旧runtime v1/v2用です。PG版では上記の正式版手順を使い、候補を渡す場合はv2を指定します。
 
 `export-dev-runtime.py`の任意引数`--managed-profile PATH`には、既exact Profile v1の完全なUTF-8 JSONを指定します。
 encoding、完全environment、管理property等を含む明示入力で、部分設定からの補完や承認済みprofileの生成は行いません。

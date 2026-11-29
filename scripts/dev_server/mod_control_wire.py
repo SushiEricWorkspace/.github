@@ -102,11 +102,16 @@ def decode_descriptor(raw: bytes) -> dict:
     """descriptorの構文と固定pathを検証する。ファイル実体・ACL・P本人は別途照合する。"""
     _require(type(raw) is bytes and 0 < len(raw) <= MAX_FRAME - 4, "descriptorのサイズが不正です")
     value = _json(raw)
+    postgresql = type(value.get("version")) is int and value["version"] == 2
     _fields(value, {"version", "purpose", "descriptorId", "managementRoot", "instanceId", "leaseId", "epoch",
                     "generationId", "runtimeRunId", "startNonce", "artifactId", "runtimeManifestHash",
-                    "worldRoot", "shopDirectory", "controller", "endpoint"})
-    _require(type(value["version"]) is int and value["version"] == 1 and value["purpose"] == PURPOSE,
+                    "worldRoot", "shopDirectory", "controller", "endpoint"} |
+            ({"storageContractVersion", "database", "postgresSettingsSha256"} if postgresql else set()))
+    _require(type(value["version"]) is int and value["version"] in (1, 2) and value["purpose"] == PURPOSE,
              "descriptorのversion/purposeが不正です")
+    if postgresql:
+        from .postgresql_context import validate_descriptor_database
+        validate_descriptor_database(value)
     for name in ("descriptorId", "instanceId", "leaseId", "generationId", "runtimeRunId", "startNonce", "artifactId"):
         _text(value[name])
         _require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", value[name]) is not None, "固定識別子が不正です")
@@ -307,6 +312,7 @@ def _descriptor_binding(descriptor, management):
 def correlate_grant(hello_frame: bytes, grant_frame: bytes, descriptor_raw: bytes) -> dict:
     """beginRun前にGRANTとdescriptorの固定P/lease/epoch/世代を照合する。native認証は別途必要。"""
     descriptor = decode_descriptor(descriptor_raw)
+    _require(descriptor["version"] == 1, "PG承認にはwire3の独立profile contextが必要です")
     response = correlate_response(hello_frame, grant_frame)
     _require(response["type"] == "response" and response["phase"] == "GRANT"
              and response["descriptorSha256"] == sha256(descriptor_raw), "同じdescriptorへのGRANTが必要です")
@@ -321,6 +327,7 @@ def correlate_binding(frame: bytes, descriptor_raw: bytes, *, owner: dict, manag
 
 def _correlate_binding_value(message, descriptor_raw, *, owner, management):
     descriptor = decode_descriptor(descriptor_raw)
+    _require(descriptor["version"] == 1, "PGの起動後Data相関はS4まで受け付けません")
     _require(message["type"] == "request" and message["phase"] in {"BOUND", "STOP_BLOCK", "SAVE_REQUESTED"},
              "GRANT後のrequestが必要です")
     _identity(owner)
@@ -503,16 +510,20 @@ def _profile_response(request_frame, response_frame, version):
     return response
 
 
-def _profile_context(context):
+def _profile_context(context, version=2):
     _fields(context, {"descriptorJson", "owner", "management", "expectedEvidence"})
     _require(type(context["descriptorJson"]) is str, "descriptor原UTF-8文字列が必要です")
     raw = context["descriptorJson"].encode("utf-8")
     descriptor = decode_descriptor(raw)
+    _require(descriptor["version"] != 2 or version == 3, "PG descriptorにはwire3が必要です")
     _identity(context["owner"])
     _descriptor_binding(descriptor, context["management"])
     _canonical_uuid(descriptor["leaseId"])
     _canonical_uuid(descriptor["generationId"])
     _profile_inventory(context["expectedEvidence"])
+    if descriptor["version"] == 2:
+        _require([item["id"] for item in context["expectedEvidence"]["nativeSources"]] == ["jna"],
+                 "PG承認に旧SQLite native証拠は使用できません")
     _require(all(context["owner"][k] == descriptor["controller"][k] for k in ("hostHash", "bootId")),
              "MとPのhost/bootが一致しません")
     return descriptor, raw
@@ -537,7 +548,7 @@ def correlate_grant_v3(hello_frame: bytes, grant_frame: bytes, context: dict) ->
 
 
 def _profile_grant(hello_frame, grant_frame, context, version):
-    descriptor, raw = _profile_context(context)
+    descriptor, raw = _profile_context(context, version)
     response = _profile_response(hello_frame, grant_frame, version)
     _require(response["type"] == "response" and response["phase"] == "GRANT"
              and response["descriptorSha256"] == sha256(raw)
@@ -558,7 +569,7 @@ def correlate_binding_v3(frame: bytes, context: dict, *, pre_evidence_json: str 
 
 
 def _profile_binding(frame, context, pre_evidence_json, version):
-    descriptor, raw = _profile_context(context)
+    descriptor, raw = _profile_context(context, version)
     message = _decode_profile_frame(frame, version)
     _correlate_binding_value(_v2_projection(message), raw, owner=context["owner"], management=context["management"])
     if message["phase"] == "BOUND":

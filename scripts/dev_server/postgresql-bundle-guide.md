@@ -52,7 +52,7 @@ PGのserver/gameTest classpathは固定DataModel/Coreの実解決JARを各1件�
 classpath・DLI classPathGroups・remapの参照先は、記録済み解決依存と固定したMod出力directoryに限定する。依存一覧外の追加JARは受け付けない。旧helperとmanaged候補の禁止パスはNFC/casefoldで判定し、旧C/W・proxyコマンド入口からのPG選択も拒否する。
 directoryは`classes/<hash>`という保存名だけで許可しない。固定Mod commitのsource root配下にある`build/classes/{java,kotlin}/{main,gametest,postgresFixture}`と`build/resources/{main,gametest,postgresFixture}`だけを、`inputs/mod-outputs.json` version 1へ記録する。記録はsourceCommitとoutputs（source相対path・bundle directory・全fileの相対path/size/SHA-256）を持ち、verifyは内容hashで導いたdirectory名とbundle実体を照合する。空出力も固定markerで検証する。通常serverはmainのみ、gameTestは3 source setを参照できる。
 出力記録のない旧S1 PG bundleは新しいverifyで受け付けない。既存bundleを変更・削除せず、検証済み入力から再freezeする。旧SQLite layout/runtimeの契約と保存データ形式は変更しない。
-PGの段階prepare→freezeは正式監査入力でprepareし、その準備IDだけをfreezeへ渡す。旧managed候補は渡さない。旧runtime v1/v2では従来どおり候補が必要。具体的な引数は[runtime出力ガイド](runtime-export-guide.md#正式ライブラリを使う場合)を参照する。
+PGの段階prepare→freezeは正式監査入力でprepareし、その準備IDをfreezeへ渡す。S2以降は任意で固定Modのv2候補を指定でき、旧v1候補は渡さない。旧runtime v1/v2では従来どおり候補が必要。具体的な引数は[runtime出力ガイド](runtime-export-guide.md#正式ライブラリを使う場合)、S2の受付と未検証境界は[PG参照ガイド](postgresql-context-guide.md)を参照する。
 正式監査入力/source lock v2の`publications`は固定Mod exporterの契約どおり6件を維持する。PGでは追加の`postgresqlCoreModule`にCore moduleの1件を指定する。欄はpublicationsと同じcoordinate/path/sha256/extension/classifier/originで、extensionはmodule、classifierは空文字。管理側でUUID別Mavenへコピーし、準備snapshotとbundleへ収録する。可搬lockではpathをfileへ変換する。Modへ渡すrecipeのpublicationsを7件へ変更しない。
 
 ## 後続へ渡す確定物と残る設定

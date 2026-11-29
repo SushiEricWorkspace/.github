@@ -50,6 +50,12 @@ def absolute_path(value: str, path: str = "path") -> PurePosixPath | PureWindows
     return PurePosixPath(value)
 
 
+def path_identity(value) -> PurePosixPath | PureWindowsPath:
+    """分離判定ではAPFS等の大小文字・Unicode別表記を同一として扱う。実体検証は別途必要。"""
+    parsed = absolute_path(str(value))
+    return type(parsed)(unicodedata.normalize("NFC", str(parsed)).casefold())
+
+
 def _validate(value, schema: dict, path: str) -> None:
     if "ref" in schema:
         name = schema["ref"]
@@ -107,9 +113,8 @@ def validate(kind: str, value: dict) -> None:
         destination = absolute_path(backup["destination"], "inventory.backup.destination")
         _require(type(root) is type(destination), kind, "管理rootとバックアップ先のOS形式を揃えてください")
         # APFSの大小文字・Unicode同名解決も、安全側に重複として扱う。
-        flavor = type(root)
-        root = flavor(unicodedata.normalize("NFC", str(root)).casefold())
-        destination = flavor(unicodedata.normalize("NFC", str(destination)).casefold())
+        root = path_identity(root)
+        destination = path_identity(destination)
         _require(root != destination and root not in destination.parents and destination not in root.parents, kind, "バックアップ先と管理rootを分離してください")
         ids, ports = [], []
         for instance in value["instances"]:

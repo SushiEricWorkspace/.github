@@ -52,6 +52,7 @@ def _managed_argfile(arguments: list[str], encoding: str) -> bytes:
 
 
 _MANAGED_CANDIDATE = "launch/managed-server-candidate.json"
+_POSTGRESQL_CANDIDATE = "launch/managed-postgresql-candidate.json"
 _MANAGED_PATHS = ("bundle", "run", "auxiliary", "privateTmp", "controlDescriptor", "runtimeManifest", "proofPath")
 _MANAGED_PROPERTIES = {"sushieric.managed." + name: name for name in
                        ("instanceId", "generationId", "startNonce", "proofPath", "runtimeManifest",
@@ -89,17 +90,27 @@ def _managed_environment(value):
 
 
 def _validate_managed_profile(profile):
-    _managed_fields(profile, ("version", "purpose", "role", "platform", "argfileEncoding", "mainClass", "classpath",
-                              "jvmArgs", "args", "environment", "dliText", "remapClasspath"))
-    _require(type(profile["version"]) is int and profile["version"] == 1
+    postgresql = type(profile) is dict and type(profile.get("version")) is int and profile["version"] == 2
+    _managed_fields(profile, {"version", "purpose", "role", "platform", "argfileEncoding", "mainClass", "classpath",
+                              "jvmArgs", "args", "environment", "dliText", "remapClasspath"}
+                    | ({"storageContractVersion"} if postgresql else set()))
+    _require(type(profile["version"]) is int and profile["version"] in (1, 2)
              and profile["purpose"] == "managed-launch-exact" and profile["role"] == "M",
              "managed launch: version/purpose/roleが不正です")
+    properties = dict(_MANAGED_PROPERTIES)
+    if postgresql:
+        _require(type(profile["storageContractVersion"]) is int and profile["storageContractVersion"] == 2,
+                 "managed launch: PG storage contract v2が必要です")
+        properties["sushieric.postgresql.settings"] = "postgresSettings"
     _require(type(profile["platform"]) is str and profile["platform"] in ("Windows", "Darwin"),
              "managed launch: OSが不正です")
     _require(type(profile["argfileEncoding"]) is str and profile["argfileEncoding"] in
              (("utf-8", "windows-31j") if profile["platform"] == "Windows" else ("utf-8",)),
              "managed launch: encodingがOSと一致しません")
     _managed_environment(profile["environment"])
+    if postgresql:
+        _require(not any(key.upper().startswith("PG") for key in profile["environment"]),
+                 "managed launch: PG環境上書きは禁止です")
     keys = [key.casefold() if profile["platform"] == "Windows" else key for key in profile["environment"]]
     _require(len(keys) == len(set(keys)), "managed launch: env keyが重複しています")
     for value in profile["environment"].values():
@@ -119,7 +130,7 @@ def _validate_managed_profile(profile):
     for value in profile["args"]:
         _managed_tokens(value, set())
         _require(not value.startswith("@"), "managed launch: 追加argfileは禁止です")
-    expected_properties = {key: "${" + name + "}" for key, name in _MANAGED_PROPERTIES.items()}
+    expected_properties = {key: "${" + name + "}" for key, name in properties.items()}
     expected_properties["fabric.dli.config"] += "/server-launch.cfg"
     flags, actual_properties = set(), {}
     for argument in profile["jvmArgs"]:
@@ -131,8 +142,9 @@ def _validate_managed_profile(profile):
             _require(bool(key), "managed launch: propertyが不正です")
             flag = "property:" + key
             actual_properties[key] = value
-            if key in _MANAGED_PROPERTIES:
-                allowed.add(_MANAGED_PROPERTIES[key])
+            _require(not postgresql or not key.startswith("org.sqlite."), "managed launch: PGにSQLite propertyは使用できません")
+            if key in properties:
+                allowed.add(properties[key])
             elif key == "org.sqlite.tmpdir":
                 _require(value == "${privateTmp}", "managed launch: SQLite temp slotが不正です")
                 allowed.add("privateTmp")
@@ -160,12 +172,13 @@ def validate_managed_launch(profile: dict, context: dict, observed: dict) -> Non
     通常launchでも使用する。profile承認・native本人・実起動は呼出側で別途検証する。
     """
     _validate_managed_profile(profile)
-    _managed_fields(context, (*_MANAGED_PATHS, "instanceId", "generationId", "startNonce", "controlDescriptorSha256"))
+    paths = (*_MANAGED_PATHS, "postgresSettings") if profile["version"] == 2 else _MANAGED_PATHS
+    _managed_fields(context, (*paths, "instanceId", "generationId", "startNonce", "controlDescriptorSha256"))
     path_type = PureWindowsPath if profile["platform"] == "Windows" else PurePosixPath
     for name, value in context.items():
         _managed_text(value)
         _require("${" not in value, "managed launch: context内のtokenは禁止です")
-        if name in _MANAGED_PATHS:
+        if name in paths:
             _require(path_type(value).is_absolute(), "managed launch: 絶対pathが必要です")
     for name in ("instanceId", "startNonce"):
         _require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", context[name]) is not None,
@@ -245,6 +258,9 @@ def _match_managed_candidate(root: Path, profile: dict):
     additions = {"-D" + key + "=${" + value + "}" for key, value in _MANAGED_PROPERTIES.items()
                  if key != "fabric.dli.config"}
     additions.update({"-XX:+DisableAttachMechanism", "-Dorg.sqlite.tmpdir=${privateTmp}"})
+    if profile["version"] == 2:
+        additions.discard("-Dorg.sqlite.tmpdir=${privateTmp}")
+        additions.add("-Dsushieric.postgresql.settings=${postgresSettings}")
     original = [value.replace("${run}/.launch", "${auxiliary}") for value in source["jvmArgs"]]
     index = 0
     for argument in profile["jvmArgs"]:
@@ -263,9 +279,15 @@ def validate_bundle_managed_launch(root: Path, context: dict, observed: dict) ->
     """
     root = root.absolute()
     manifest = verify_bundle(root)
-    entries = [entry for entry in manifest["files"] if entry["path"] == _MANAGED_CANDIDATE]
+    _validate_verified_managed_launch(root, context, observed, manifest)
+
+
+def _validate_verified_managed_launch(root, context, observed, manifest):
+    """同じ承認処理で直前に検証したbundleのmanifestを再利用する。"""
+    candidate_path = _POSTGRESQL_CANDIDATE if manifest["schemaVersion"] == 3 else _MANAGED_CANDIDATE
+    entries = [entry for entry in manifest["files"] if entry["path"] == candidate_path]
     _require(len(entries) == 1, "managed candidate: bundleに候補がありません")
-    data = regular_bytes(root / _MANAGED_CANDIDATE)
+    data = regular_bytes(root / candidate_path)
     _require(digest(data) == entries[0]["sha256"], "managed candidate: raw hashが一致しません")
     _require(type(context) is dict and context.get("bundle") == str(root)
              and context.get("runtimeManifest") == str(root / "runtime.json"),
@@ -465,8 +487,11 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
     release = recipe["recipeVersion"] == 3
     from .postgresql_bundle import MODEL_COORDINATE, freeze_inputs
     postgresql = recipe["dataModelCoordinate"] == MODEL_COORDINATE
-    _require(not postgresql or release and managed_profile_path is None,
+    _require(not postgresql or release,
              "recipe: PGは正式入力専用です。旧managed候補は使用できません")
+    if managed_profile_path is not None:
+        candidate = _read_managed_profile(regular_bytes(managed_profile_path))
+        _require((candidate["version"] == 2) == postgresql, "managed candidate: PG/旧profileが混在しています")
     _require((lock["sourceLockVersion"] == 2) == release, "recipe: 入力lockとrecipeの版が一致しません")
     if release:
         _require(all(recipe.get(key) == lock[key] for key in
@@ -517,8 +542,10 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
                                                    "machine": platform.machine(), "profiles": profiles}))
     if managed_profile_path is not None:
         data = freezer.read(managed_profile_path)
-        _match_managed_candidate(staging, _read_managed_profile(data))
-        freezer.write(_MANAGED_CANDIDATE, data)
+        candidate = _read_managed_profile(data)
+        _require((candidate["version"] == 2) == postgresql, "managed candidate: PG/旧profileが混在しています")
+        _match_managed_candidate(staging, candidate)
+        freezer.write(_POSTGRESQL_CANDIDATE if postgresql else _MANAGED_CANDIDATE, data)
     freezer.write("inputs/source-lock.json", canonical(portable_lock(lock)))
     # 未追跡の実入力も保存して、hashだけでは再現不能にならないようにする。
     for source in lock["sources"]:
@@ -645,8 +672,15 @@ def verify_bundle(root: Path) -> dict:
     from .database_proxy_bundle import DESCRIPTOR as PROXY_DESCRIPTOR, DIRECTORY as PROXY_DIRECTORY, verify_proxy
     if (root / PROXY_DIRECTORY).exists() or (root / PROXY_DESCRIPTOR).exists():
         verify_proxy(root)
-    if any(entry["path"] == _MANAGED_CANDIDATE for entry in manifest["files"]):
-        _match_managed_candidate(root, _read_managed_profile(regular_bytes(root / _MANAGED_CANDIDATE)))
+    candidate_path = _POSTGRESQL_CANDIDATE if manifest["schemaVersion"] == 3 else _MANAGED_CANDIDATE
+    wrong_path = _MANAGED_CANDIDATE if manifest["schemaVersion"] == 3 else _POSTGRESQL_CANDIDATE
+    _require(not any(entry["path"].casefold() == wrong_path.casefold() for entry in manifest["files"]),
+             "managed candidate: PG/旧profileが混在しています")
+    if any(entry["path"] == candidate_path for entry in manifest["files"]):
+        candidate = _read_managed_profile(regular_bytes(root / candidate_path))
+        _require((candidate["version"] == 2) == (manifest["schemaVersion"] == 3),
+                 "managed candidate: PG/旧profileが混在しています")
+        _match_managed_candidate(root, candidate)
     return manifest
 
 
