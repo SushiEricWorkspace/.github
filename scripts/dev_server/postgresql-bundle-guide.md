@@ -50,6 +50,8 @@ dataLayout v2の`databaseAdapters`は登録型`postgresql-pgdump-v1`だけを1�
 S1のfreeze/verifyは実JVM/PGを開始しない。PGのlaunch_commandとHost CLI選択は未対応として作用前拒否する。既存generation prepareとtemplate-initも旧layout限定なのでPGを拒否する。S1成功はNEW_GAME prepare/start、実P、両OSnative、実DB割当、実復元成功を意味しない。
 PGのserver/gameTest classpathは固定DataModel/Coreの実解決JARを各1件参照する必要がある。runtimeのlaunchと保存server profileも照合し、正式JARの収録だけで実使用済みとは扱わない。管理起動用profileの承認はS2の担当範囲とする。
 classpath・DLI classPathGroups・remapの参照先は、記録済み解決依存と固定したMod出力directoryに限定する。依存一覧外の追加JARは受け付けない。旧helperとmanaged候補の禁止パスはNFC/casefoldで判定し、旧C/W・proxyコマンド入口からのPG選択も拒否する。
+directoryは`classes/<hash>`という保存名だけで許可しない。固定Mod commitのsource root配下にある`build/classes/{java,kotlin}/{main,gametest,postgresFixture}`と`build/resources/{main,gametest,postgresFixture}`だけを、`inputs/mod-outputs.json` version 1へ記録する。記録はsourceCommitとoutputs（source相対path・bundle directory・全fileの相対path/size/SHA-256）を持ち、verifyは内容hashで導いたdirectory名とbundle実体を照合する。空出力も固定markerで検証する。通常serverはmainのみ、gameTestは3 source setを参照できる。
+出力記録のない旧S1 PG bundleは新しいverifyで受け付けない。既存bundleを変更・削除せず、検証済み入力から再freezeする。旧SQLite layout/runtimeの契約と保存データ形式は変更しない。
 PGの段階prepare→freezeは正式監査入力でprepareし、その準備IDだけをfreezeへ渡す。旧managed候補は渡さない。旧runtime v1/v2では従来どおり候補が必要。具体的な引数は[runtime出力ガイド](runtime-export-guide.md#正式ライブラリを使う場合)を参照する。
 正式監査入力/source lock v2の`publications`は固定Mod exporterの契約どおり6件を維持する。PGでは追加の`postgresqlCoreModule`にCore moduleの1件を指定する。欄はpublicationsと同じcoordinate/path/sha256/extension/classifier/originで、extensionはmodule、classifierは空文字。管理側でUUID別Mavenへコピーし、準備snapshotとbundleへ収録する。可搬lockではpathをfileへ変換する。Modへ渡すrecipeのpublicationsを7件へ変更しない。
 

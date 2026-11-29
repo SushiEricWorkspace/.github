@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -11,9 +12,13 @@ from unittest.mock import patch
 from .build_inputs import canonical, capture_sources, digest
 from .contracts import ContractError, POSTGRESQL_LAYOUT_ID, POSTGRESQL_ADAPTER, validate
 from .database_adapter import _archive, host_adapter_command
-from .postgresql_bundle import BUNDLE_INPUTS, SOURCE_INPUTS, verify_dependency_selection, verify_inputs
+from .postgresql_bundle import BUNDLE_INPUTS, MOD_OUTPUTS, SOURCE_INPUTS, verify_dependency_selection, verify_inputs
 from .runtime_bundle import _files, freeze, launch_command, verify_bundle
 from . import test_release_inputs
+
+
+SHADOW_CLASSES = ("io/github/sushiericworkspace/sushiericdatamodel/database/host/HostAdapterCli.class",
+                  "io/github/sushiericworkspace/combatcore/combat/attack/sequence/AttackRecord.class")
 
 
 class PostgresqlBundleTests(unittest.TestCase):
@@ -36,6 +41,16 @@ class PostgresqlBundleTests(unittest.TestCase):
                 sha256={"-runtime.zip" if entry["extension"] == "zip" else "." + entry["extension"]:
                         entry["sha256"] for entry in entries})
         mod = self.fixture.sources / "SushiEricServerMod"
+        (mod / ".git/info/exclude").write_text("/build/\n", encoding="utf-8")
+        old_classes = self.fixture.classes
+        self.fixture.classes = mod / "build/classes/java/main"
+        shutil.copytree(old_classes, self.fixture.classes)
+        for profile in self.fixture.recipe["profiles"].values():
+            profile["classpath"] = [str(self.fixture.classes) if value == str(old_classes) else value
+                                    for value in profile["classpath"]]
+        config = self.fixture.root / "mutable-cache/launch.cfg"
+        config.write_text(config.read_text(encoding="utf-8").replace(str(old_classes), str(self.fixture.classes)),
+                          encoding="utf-8")
         source_inputs = mod / SOURCE_INPUTS
         source_inputs.parent.mkdir()
         self.data = (json.dumps(self.inputs, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -207,6 +222,113 @@ class PostgresqlBundleTests(unittest.TestCase):
             mutation(lock, sources)
             with self.subTest(mutation=mutation), self.assertRaises(ContractError):
                 verify_inputs(self.data, lock, sources)
+
+    def test_unrecorded_class_directory_is_rejected_from_profile_dli_and_remap(self):
+        directory = self.fixture.root / "unrecorded-old-classes"
+        for name in SHADOW_CLASSES:
+            path = directory / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old library class")
+        original = deepcopy(self.fixture.recipe["profiles"])
+        argfiles = {Path(arg[1:]) for profile in original.values() for arg in profile["jvmArgs"] if arg.startswith("@")}
+        config = self.fixture.root / "mutable-cache/launch.cfg"
+        remap = self.fixture.root / "mutable-cache/remap.txt"
+        saved = {path: path.read_bytes() for path in (*argfiles, config, remap)}
+        for source in ("profile", "dli", "remap"):
+            self.fixture.recipe["profiles"] = deepcopy(original)
+            for path, data in saved.items():
+                path.write_bytes(data)
+            if source == "profile":
+                for profile in self.fixture.recipe["profiles"].values():
+                    profile["classpath"].insert(0, str(directory))
+                    argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
+                    argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+            elif source == "dli":
+                config.write_text(saved[config].decode("utf-8") + "\ncommonProperties\n\tfabric.classPathGroups=" + str(directory) + "\n", encoding="utf-8")
+            else:
+                remap.write_bytes(saved[remap] + os.pathsep.encode() + str(directory).encode())
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "固定Mod外の未記録directory"):
+                self.fixture.freeze()
+
+    def test_rehashed_bundle_rejects_unrecorded_class_directory_in_all_launch_inputs(self):
+        bundle = self.fixture.freeze()
+        entries = [dict(path=name, kind="regular", size=len(b"old library class"), sha256=digest(b"old library class"))
+                   for name in sorted(SHADOW_CLASSES)]
+        directory = "classes/" + digest(canonical(entries))
+        for entry in entries:
+            path = bundle / directory / entry["path"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old library class")
+        profile_path = bundle / "launch/profiles.json"
+        config = bundle / "launch/gameTest-launch.cfg"
+        remap = bundle / "launch/gameTest-remap-classpath.txt"
+        original = {path: path.read_bytes() for path in (profile_path, config, remap)}
+        for source in ("profile", "dli", "remap"):
+            for path, data in original.items():
+                path.write_bytes(data)
+            if source == "profile":
+                launch = json.loads(profile_path.read_bytes())
+                launch["profiles"]["gameTest"]["classpath"].insert(0, directory)
+                profile_path.write_bytes(canonical(launch))
+            elif source == "dli":
+                config.write_bytes(original[config] + ("\tfabric.classPathGroups=${bundle}/" + directory + "\n").encode())
+            else:
+                remap.write_bytes(original[remap] + (os.pathsep + "${bundle}/" + directory).encode())
+            self.rehash(bundle)
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
+                verify_bundle(bundle)
+
+    def test_fixed_mod_source_set_outputs_remain_available(self):
+        mod = self.fixture.sources / "SushiEricServerMod"
+        outputs = ("build/classes/java/main", "build/classes/kotlin/main", "build/resources/main",
+                   "build/classes/java/gametest", "build/classes/kotlin/gametest", "build/resources/gametest",
+                   "build/classes/java/postgresFixture", "build/classes/kotlin/postgresFixture", "build/resources/postgresFixture")
+        for relative in outputs:
+            path = mod / relative
+            path.mkdir(parents=True, exist_ok=True)
+            if relative != "build/classes/java/gametest":
+                (path / "output.marker").write_text(relative, encoding="utf-8")
+        for role, profile in self.fixture.recipe["profiles"].items():
+            allowed = [str(mod / relative) for relative in sorted(outputs)
+                       if role == "gameTest" or relative.endswith("/main")]
+            profile["classpath"] = list(dict.fromkeys([*profile["classpath"], *allowed]))
+            argfile = self.fixture.root / (role + ".args")
+            argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+            profile["jvmArgs"] = ["@" + str(argfile) if arg.startswith("@") else arg for arg in profile["jvmArgs"]]
+        bundle = self.fixture.freeze()
+        record = json.loads((bundle / MOD_OUTPUTS).read_bytes())
+        self.assertEqual(set(outputs), {output["path"] for output in record["outputs"]})
+        self.assertNotIn(str(mod), json.dumps(record))
+        verify_bundle(bundle)
+        test_only = next(output["directory"] for output in record["outputs"] if output["path"] == "build/classes/java/gametest")
+        profile_path = bundle / "launch/profiles.json"
+        launch = json.loads(profile_path.read_bytes())
+        launch["profiles"]["server"]["classpath"].insert(0, test_only)
+        profile_path.write_bytes(canonical(launch))
+        self.rehash(bundle)
+        with self.assertRaisesRegex(ContractError, "未監査"):
+            verify_bundle(bundle)
+
+    def test_mod_output_inventory_and_source_binding_are_verified(self):
+        bundle = self.fixture.freeze()
+        path = bundle / MOD_OUTPUTS
+        original = path.read_bytes()
+        for change in (lambda record: record.update(sourceCommit="0" * 40),
+                       lambda record: record["outputs"][0].update(path="build/unrecorded"),
+                       lambda record: record["outputs"][0].update(directory="classes/" + "0" * 64)):
+            record = json.loads(original)
+            change(record)
+            path.write_bytes(canonical(record))
+            self.rehash(bundle)
+            with self.assertRaisesRegex(ContractError, "Mod出力"):
+                verify_bundle(bundle)
+        path.write_bytes(original)
+        record = json.loads(original)
+        output = record["outputs"][0]
+        (bundle / output["directory"] / output["files"][0]["path"]).write_bytes(b"changed Mod output")
+        self.rehash(bundle)
+        with self.assertRaisesRegex(ContractError, "Mod出力のfile集合"):
+            verify_bundle(bundle)
 
     def test_source_crlf_is_frozen_as_pinned_git_blob_lf(self):
         source = self.fixture.sources / "SushiEricServerMod" / SOURCE_INPUTS

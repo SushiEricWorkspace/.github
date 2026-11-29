@@ -535,6 +535,9 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
             pom = model_pom
             dependencies.append({"coordinate": artifact["coordinate"], "file": freezer.copy(pom)})
     freezer.write("inputs/dependencies.json", canonical(dependencies))
+    if postgresql:
+        from .postgresql_bundle import freeze_mod_outputs
+        freeze_mod_outputs(freezer, lock)
     publications = []
     for item in lock.get("publications", []):
         path = Path(item["path"])

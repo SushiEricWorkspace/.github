@@ -2,10 +2,9 @@
 
 import json
 from pathlib import Path
-import re
 import unicodedata
 
-from .build_inputs import digest, regular_bytes
+from .build_inputs import canonical, digest, regular_bytes
 from .contracts import ContractError, validate_relative_path
 
 
@@ -14,6 +13,10 @@ INPUTS_SHA256 = "8660ee977f3b3b435881f0326942b8fd01aebd93412b9e3fc6760fb08ebb65d
 SOURCE_INPUTS = "gradle/postgresql-release-inputs.json"
 BUNDLE_INPUTS = "inputs/postgresql-release-inputs.json"
 MODEL_COORDINATE = "io.github.sushiericworkspace:sushieric-datamodel:0.4.0"
+MOD_OUTPUTS = "inputs/mod-outputs.json"
+MOD_OUTPUT_PATHS = {f"build/{kind}/{source_set}"
+                    for kind in ("classes/java", "classes/kotlin", "resources")
+                    for source_set in ("main", "gametest", "postgresFixture")}
 
 
 def _require(condition, message):
@@ -88,35 +91,77 @@ def _path_key(value):
     return unicodedata.normalize("NFC", value).casefold()
 
 
+def freeze_mod_outputs(freezer, lock):
+    """固定Mod配下のsource set出力だけを、相対pathと全file hashで記録する。"""
+    source = next(source for source in lock["sources"] if source["record"]["repo"] == "SushiEricServerMod")
+    root = Path(source["root"]).absolute()
+    outputs = []
+    for path, directory in freezer.references.items():
+        if not path.is_dir():
+            continue
+        try:
+            relative = path.relative_to(root).as_posix()
+        except ValueError:
+            raise ContractError("postgresql bundle: 固定Mod外の未記録directoryです") from None
+        _require(relative in MOD_OUTPUT_PATHS, "固定Modのsource set出力ではないdirectoryです")
+        outputs.append(dict(path=relative, directory=directory, files=freezer.inputs[path]))
+    freezer.write(MOD_OUTPUTS, canonical(dict(version=1, sourceCommit=source["record"]["commit"],
+                                             outputs=sorted(outputs, key=lambda entry: entry["path"]))))
+
+
+def _verify_mod_outputs(root, manifest):
+    record = json.loads(regular_bytes(root / MOD_OUTPUTS))
+    _require(record.keys() == {"version", "sourceCommit", "outputs"}
+             and type(record["version"]) is int and record["version"] == 1
+             and record["sourceCommit"] == MOD_COMMIT, "Mod出力の契約・source commitが一致しません")
+    directories = {"server": set(), "gameTest": set()}
+    paths = set()
+    for output in record["outputs"]:
+        _require(output.keys() == {"path", "directory", "files"} and output["path"] in MOD_OUTPUT_PATHS
+                 and output["path"] not in paths, "Mod出力の相対pathが未登録または重複しています")
+        paths.add(output["path"])
+        directory = "classes/" + digest(canonical(output["files"]))
+        _require(output["directory"] == directory, "Mod出力のdirectory hashが一致しません")
+        prefix = directory + "/"
+        observed = [dict(entry, path=entry["path"][len(prefix):]) for entry in manifest["files"]
+                    if entry["path"].startswith(prefix)]
+        expected = output["files"] or [dict(path=".runtime-empty", kind="regular", size=0, sha256=digest(b""))]
+        _require(observed == expected, "Mod出力のfile集合・hashが一致しません")
+        directories["gameTest"].add(_path_key(directory))
+        if output["path"].endswith("/main"):
+            directories["server"].add(_path_key(directory))
+    return directories
+
+
 def _verify_launch_inputs(root, manifest, launch, dependencies):
     audited = {_path_key(entry["file"]) for entry in dependencies}
     files = {_path_key(entry["path"]) for entry in manifest["files"]}
+    directories = _verify_mod_outputs(root, manifest)
     separator = ";" if launch["platform"] == "Windows" else ":"
 
-    def check(name):
+    def check(name, role):
         validate_relative_path(name)
         key = _path_key(name)
-        directory = re.fullmatch(r"classes/[0-9a-f]{64}", name) is not None
-        _require(key in audited or directory and any(path.startswith(key + "/") for path in files),
+        _require(key in audited and key in files or key in directories[role],
                  "起動classpathに未監査の入力があります")
 
-    def check_tokens(value):
+    def check_tokens(value, role):
         for item in filter(None, value.split(separator)):
             _require(item.startswith("${bundle}/"), "起動classpathに外部参照があります")
-            check(item[len("${bundle}/"):])
+            check(item[len("${bundle}/"):], role)
 
     for role in ("server", "gameTest"):
         for name in launch["profiles"][role]["classpath"]:
-            check(name)
+            check(name, role)
         config = regular_bytes(root / f"launch/{role}-launch.cfg").decode("utf-8")
         for line in config.splitlines():
             key, _, value = line.strip().partition("=")
             if key.strip() == "fabric.classPathGroups":
-                check_tokens(value)
+                check_tokens(value, role)
             if key.strip() == "fabric.remapClasspathFile":
                 _require(value == f"${{run}}/.launch/{role}-remap-classpath.txt",
                          "remap classpathの参照先が一致しません")
-        check_tokens(regular_bytes(root / f"launch/{role}-remap-classpath.txt").decode("utf-8"))
+        check_tokens(regular_bytes(root / f"launch/{role}-remap-classpath.txt").decode("utf-8"), role)
 
 
 def verify_postgresql_bundle(root, manifest, lock):
