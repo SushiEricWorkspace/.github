@@ -223,7 +223,7 @@ def main():
                 root, args.store.absolute(), args.prepared_id, task_id, args.owner)
             from dev_server.postgresql_bundle import MODEL_COORDINATE
             postgresql = state["dataModelCoordinate"] == MODEL_COORDINATE
-            if postgresql and profile_raw is not None:
+            if postgresql and profile_raw is not None and _read_managed_profile(profile_raw)["version"] != 2:
                 raise ContractError("freeze: PGには旧managed候補を指定できません")
             if not postgresql and profile_raw is None:
                 raise ContractError("freeze: 独立供給された--managed-profileが必要です")

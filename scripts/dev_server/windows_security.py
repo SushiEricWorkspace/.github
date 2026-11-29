@@ -105,8 +105,9 @@ def require_private(*, path=None, handle=None) -> None:
         ace = w.LPVOID()
         _check(advapi.GetAce(acl, 0, ctypes.byref(ace)))
         kind = ctypes.c_ubyte.from_address(ace.value).value
+        flags = ctypes.c_ubyte.from_address(ace.value + 1).value
         mask = w.DWORD.from_address(ace.value + 4).value
-        if kind != 0 or mask != 0x1F01FF or _sid_string(ace.value + 8) != current_sid():
+        if kind != 0 or flags & 0x08 or mask != 0x1F01FF or _sid_string(ace.value + 8) != current_sid():
             raise PermissionError("所有者限定の全アクセス許可ではありません")
     finally:
         kernel.LocalFree(descriptor)

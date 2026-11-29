@@ -111,6 +111,36 @@ class PostgresqlBundleTests(unittest.TestCase):
             with self.subTest(command=command.__name__), self.assertRaisesRegex(ContractError, "PGで旧"):
                 command(bundle)
 
+    def test_pg_candidate_freeze_verify_and_exact_readback(self):
+        from .runtime_bundle import validate_bundle_managed_launch
+        base, profile, path = self.fixture.managed_candidate()
+        profile.update(version=2, storageContractVersion=2)
+        profile["jvmArgs"].remove("-Dorg.sqlite.tmpdir=${privateTmp}")
+        profile["jvmArgs"].append("-Dsushieric.postgresql.settings=${postgresSettings}")
+        path.write_bytes(canonical(profile))
+        bundle = self.fixture.freeze_managed(path)
+        self.assertEqual(path.read_bytes(), (bundle / "launch/managed-postgresql-candidate.json").read_bytes())
+        self.assertFalse((bundle / "launch/managed-server-candidate.json").exists())
+        self.fixture.managed_additions.remove("-Dorg.sqlite.tmpdir=${privateTmp}")
+        context, actual = self.fixture.independent_launch_inputs(base, bundle)
+        context["postgresSettings"] = str(self.fixture.root / "external-settings/settings.json")
+        # 元exportから作った入力へ、独立固定したPG settings slotだけを追加する。
+        from .runtime_bundle import _managed_argfile
+        import re
+        expand = lambda value: re.sub(r"\$\{([^{}]+)\}", lambda m: context[m[1]], value)
+        arguments = [*map(expand, profile["jvmArgs"]), "-cp",
+                     os.pathsep.join(str(bundle / entry) for entry in profile["classpath"]),
+                     profile["mainClass"], *profile["args"]]
+        actual["auxiliaryFiles"]["java.args"] = _managed_argfile(arguments, "utf-8")
+        validate_bundle_managed_launch(bundle, context, actual)
+        with self.assertRaisesRegex(ContractError, "start gate"):
+            launch_command(bundle, "server", Path(context["run"]))
+        wrong = deepcopy(profile)
+        wrong["storageContractVersion"] = 1
+        (bundle / "launch/managed-postgresql-candidate.json").write_bytes(canonical(wrong))
+        self.rehash(bundle)
+        with self.assertRaises(ContractError): verify_bundle(bundle)
+
     def test_case_aliases_cannot_include_old_helpers_or_managed_candidate(self):
         bundle = self.fixture.freeze()
         names = ("adapter/OFFLINE-CONTROLLER.JSON", "adapter/OFFLINE-CONTROLLER/old.jar",
@@ -470,9 +500,12 @@ class PostgresqlBundleTests(unittest.TestCase):
 
     def test_freeze_rejects_dev_recipe_and_old_managed_candidate(self):
         self.fixture.recipe_path.write_bytes(canonical(self.fixture.recipe))
-        with self.assertRaisesRegex(ContractError, "旧managed候補"):
+        from .test_managed_profile import fixture
+        profile_path = self.fixture.root / "old-profile.json"
+        profile_path.write_bytes(canonical(fixture()[0]))
+        with self.assertRaisesRegex(ContractError, "PG/旧profile"):
             freeze(self.fixture.recipe_path, self.fixture.lock, self.fixture.store,
-                   managed_profile_path=self.fixture.root / "old-profile.json")
+                   managed_profile_path=profile_path)
         self.assertFalse(self.fixture.store.exists())
         self.fixture.recipe["recipeVersion"] = 2
         with self.assertRaises(ContractError):
