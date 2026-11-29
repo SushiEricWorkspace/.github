@@ -51,6 +51,19 @@ def publication_inputs(lock):
     return lock.get("publications", []) + ([lock["postgresqlCoreModule"]] if "postgresqlCoreModule" in lock else [])
 
 
+def verify_publication_layout(lock):
+    """Mod用6件と管理側Core moduleの配置を別々に照合する。"""
+    selected = lock["librarySelection"]
+    key = lambda entry: (entry["coordinate"], entry["extension"], entry["classifier"])
+    expected = expected_files(selected)
+    require(len(lock["publications"]) == len(expected) and
+            {key(entry) for entry in lock["publications"]} == {key(entry) for entry in expected},
+            "Mod用の正式6成果物の配置が一致しません")
+    if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
+        require("postgresqlCoreModule" in lock and key(lock["postgresqlCoreModule"]) ==
+                (selected["combatCoreCoordinate"], "module", ""), "管理側のCore module固定入力が必要です")
+
+
 def _gh(*args):
     process = subprocess.run(["gh", *args], capture_output=True)
     require(process.returncode == 0, "GitHubの読取りに失敗しました")
@@ -98,9 +111,8 @@ def verify_libraries(lock, root=None, *, online=False):
     require(selected == selection(selected["dataModelCoordinate"].split(":")[-1],
                                   selected["combatCoreCoordinate"].split(":")[-1]), "選択GAVが不正です")
     expected = expected_files(selected)
-    require(len(lock["publications"]) == len(expected), "Mod用の正式6成果物が必要です")
+    verify_publication_layout(lock)
     if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
-        require("postgresqlCoreModule" in lock, "管理側のCore module固定入力が必要です")
         expected.append(dict(coordinate=selected["combatCoreCoordinate"], extension="module", classifier="",
                              filename="sushieric-combat-core-0.2.0.module"))
     key = lambda entry: (entry["coordinate"], entry["extension"], entry["classifier"])

@@ -54,7 +54,16 @@ Mod側はPR #630の確定実装を使用し、正式版の選択propertyと`runt
 Managerを登録したtaskは正式版経路の対象外です。Coreソース登録・再発行は不要です。
 
 `prepare --release-input-lock PATH`で保存した入力は`freeze --prepared-id ID`へ引き継ぎます。
-freezeには既存手順どおり独立供給の`--managed-profile`が必要です。
+旧runtime v1/v2のfreezeには独立供給の`--managed-profile`が必要です。
+PG正式版の段階freezeは`--managed-profile`なしで実行し、旧managed候補を指定した場合は拒否します。
+PG入力では6件のpublicationsに加えて管理側の`postgresqlCoreModule`を指定します（[欄の契約](postgresql-bundle-guide.md)）。
+
+```text
+python3.12 -B scripts/build-dev-runtime.py prepare --task-root TASK_ROOT --owner OWNER --store STORE --release-input-lock PG_INPUT_LOCK
+python3.12 -B scripts/build-dev-runtime.py freeze --task-root TASK_ROOT --owner OWNER --store STORE --prepared-id BUILD_ID
+```
+
+このPG手順は固定bundleを出力するだけで、管理起動の承認・PG割当・startを実行しません。
 prepare後の原本・成果物・レシピ変更も拒否します。検証でトークンを表示・保存しないでください。
 
 ## Gradleとの境界
@@ -74,7 +83,7 @@ SushiEricDataModel/CoreのPOM/JAR、処理済みmain/gametestクラス・resourc
 解決されたLoom本体とplugin依存、Gradleのlib、JDK全体をコピーします。
 JDK等にリンク・特殊ファイルがある場合も自動でたどらず拒否します。
 
-`runtime.json`にはschemaVersion 2・dataModelCoordinateの完全座標・ツールの実バージョンとSHA-256を保存します。
+`runtime.json`にはschemaVersion 2（PG正式版は3）・dataModelCoordinateの完全座標・ツールの実バージョンとSHA-256を保存します。
 LoomがSNAPSHOT指定でも解決された実体を固定し、次回起動時にネットワークから解決し直しません。
 起動プロファイルはserver/GameTestを分け、GameTestクラスを通常serverのclasspathへ追加しません。
 サーバーで読まれないclientのassets設定は除外します。起動設定の外部パスは明示adapterでbundle/runへの相対参照へ変換し、未知の外部パスや環境変数は拒否します。
@@ -159,6 +168,8 @@ Windowsでの結果はmacOS 15の運用適合・停電耐久性の証明では�
 `proxy_command`はbundle内JDKと固定main/classpathだけを使います。未同梱の古いbundleは通常の検証・API/FS動作を維持しますが、新DB入口で代替helperを探索しません。1writer/1socket、本人登録、要求上限、UNKNOWNと終了証明は[writer契約](writer-guide.md#db専用writer)に従います。固定helperの生成・公開codec互換・自己所有loopback試験と、実Mod/DBへの結合は別の検証です。
 
 ## M/serverの明示候補
+
+この節は旧runtime v1/v2用です。PG版では上記の正式版手順を使い、候補を渡しません。
 
 `export-dev-runtime.py`の任意引数`--managed-profile PATH`には、既exact Profile v1の完全なUTF-8 JSONを指定します。
 encoding、完全environment、管理property等を含む明示入力で、部分設定からの補完や承認済みprofileの生成は行いません。

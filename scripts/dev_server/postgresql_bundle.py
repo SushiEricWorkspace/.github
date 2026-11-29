@@ -2,9 +2,11 @@
 
 import json
 from pathlib import Path
+import re
+import unicodedata
 
 from .build_inputs import digest, regular_bytes
-from .contracts import ContractError
+from .contracts import ContractError, validate_relative_path
 
 
 MOD_COMMIT = "667d858c4f4388156daf042421a2f4f7a1033db1"
@@ -37,7 +39,8 @@ def verify_inputs(data, lock, sources):
                               hostAdapterCoordinate=inputs["host"]["coordinate"],
                               combatCoreCoordinate=inputs["core"]["coordinate"]),
              "release/devまたは正式GAVが混在しています")
-    from .release_inputs import publication_inputs
+    from .release_inputs import publication_inputs, verify_publication_layout
+    verify_publication_layout(lock)
     publications = publication_inputs(lock)
     _require(len(publications) == 7, "Core moduleを含む正式7成果物が必要です")
     for name in ("dataModel", "host", "core"):
@@ -81,13 +84,50 @@ def verify_dependency_selection(dependencies, selected):
                      "解決依存へrelease/devまたは旧版が混在しています")
 
 
+def _path_key(value):
+    return unicodedata.normalize("NFC", value).casefold()
+
+
+def _verify_launch_inputs(root, manifest, launch, dependencies):
+    audited = {_path_key(entry["file"]) for entry in dependencies}
+    files = {_path_key(entry["path"]) for entry in manifest["files"]}
+    separator = ";" if launch["platform"] == "Windows" else ":"
+
+    def check(name):
+        validate_relative_path(name)
+        key = _path_key(name)
+        directory = re.fullmatch(r"classes/[0-9a-f]{64}", name) is not None
+        _require(key in audited or directory and any(path.startswith(key + "/") for path in files),
+                 "起動classpathに未監査の入力があります")
+
+    def check_tokens(value):
+        for item in filter(None, value.split(separator)):
+            _require(item.startswith("${bundle}/"), "起動classpathに外部参照があります")
+            check(item[len("${bundle}/"):])
+
+    for role in ("server", "gameTest"):
+        for name in launch["profiles"][role]["classpath"]:
+            check(name)
+        config = regular_bytes(root / f"launch/{role}-launch.cfg").decode("utf-8")
+        for line in config.splitlines():
+            key, _, value = line.strip().partition("=")
+            if key.strip() == "fabric.classPathGroups":
+                check_tokens(value)
+            if key.strip() == "fabric.remapClasspathFile":
+                _require(value == f"${{run}}/.launch/{role}-remap-classpath.txt",
+                         "remap classpathの参照先が一致しません")
+        check_tokens(regular_bytes(root / f"launch/{role}-remap-classpath.txt").decode("utf-8"))
+
+
 def verify_postgresql_bundle(root, manifest, lock):
     """外部worktreeや通信を使わずPG固定入力と旧helper不在を検査する。"""
     verify_inputs(regular_bytes(root / BUNDLE_INPUTS), lock, manifest["sources"])
     dependencies = json.loads(regular_bytes(root / "inputs/dependencies.json"))
     selected = lock["librarySelection"]
     verify_dependency_selection(dependencies, selected)
-    profiles = json.loads(regular_bytes(root / "launch/profiles.json"))["profiles"]
+    launch = json.loads(regular_bytes(root / "launch/profiles.json"))
+    profiles = launch["profiles"]
+    _verify_launch_inputs(root, manifest, launch, dependencies)
     _require(manifest["launch"] == {key: profiles["server"][key] for key in ("mainClass", "classpath", "jvmArgs")},
              "runtimeとserver profileが一致しません")
     for name in ("dataModelCoordinate", "combatCoreCoordinate"):
@@ -99,8 +139,9 @@ def verify_postgresql_bundle(root, manifest, lock):
              "source lockとruntimeの入力記録が一致しません")
     from .offline_controller_bundle import DIRECTORY as offline, DESCRIPTOR as offline_descriptor
     from .database_proxy_bundle import DIRECTORY as proxy, DESCRIPTOR as proxy_descriptor
-    _require(not any(entry["path"] in (offline_descriptor, proxy_descriptor)
-                     or entry["path"].startswith((offline + "/", proxy + "/")) for entry in manifest["files"]),
+    paths = {_path_key(entry["path"]) for entry in manifest["files"]}
+    _require(not any(path in (offline_descriptor, proxy_descriptor)
+                     or path.startswith((offline + "/", proxy + "/")) for path in paths),
              "旧C/W helperはPG bundleへ収録できません")
-    _require(not any(entry["path"] == "launch/managed-server-candidate.json" for entry in manifest["files"]),
+    _require("launch/managed-server-candidate.json" not in paths,
              "旧managed承認候補はPG bundleへ収録できません")

@@ -212,8 +212,8 @@ def main():
         names.add("SushiEricCombatCore")
     github = task_github(root, Path(__file__))
     if args.stage == "freeze":
-        if profile_raw is None or not args.prepared_id:
-            raise ContractError("freeze: --prepared-idと独立供給された--managed-profileが必要です")
+        if not args.prepared_id:
+            raise ContractError("freeze: --prepared-idが必要です")
         if args.manager or args.with_core:
             raise ContractError("freeze: prepare時のbuild選択肢は準備記録から読み取ります")
         task_id = root.name
@@ -221,6 +221,12 @@ def main():
         with build_lock(root / ".build.lock"):
             state, prepared_path = load_prepared_for_freeze(
                 root, args.store.absolute(), args.prepared_id, task_id, args.owner)
+            from dev_server.postgresql_bundle import MODEL_COORDINATE
+            postgresql = state["dataModelCoordinate"] == MODEL_COORDINATE
+            if postgresql and profile_raw is not None:
+                raise ContractError("freeze: PGには旧managed候補を指定できません")
+            if not postgresql and profile_raw is None:
+                raise ContractError("freeze: 独立供給された--managed-profileが必要です")
             names = set(state["repos"])
             record_path = records.records / task_id / f"{args.prepared_id}.json"
             build_record = json.loads(regular_bytes(record_path))
@@ -240,12 +246,14 @@ def main():
                     raise ContractError("freeze: exporter開始直前のrecipe/source lock hashが一致しません")
                 source_lock = json.loads(source_lock_raw)
                 exporter = recorded_exporter(github, source_lock)
-                if regular_bytes(args.managed_profile) != profile_raw:
+                if profile_raw is not None and regular_bytes(args.managed_profile) != profile_raw:
                     raise ContractError("freeze: 明示Profileが開始前に変更されました")
-                subprocess.run([sys.executable, "-B", str(exporter), "--recipe", state["recipe"],
-                                "--source-lock", state["sourceLock"], "--store", str(args.store.absolute()),
-                                "--managed-profile", str(args.managed_profile.absolute())], cwd=github, check=True)
-                if regular_bytes(args.managed_profile) != profile_raw:
+                command = [sys.executable, "-B", str(exporter), "--recipe", state["recipe"],
+                           "--source-lock", state["sourceLock"], "--store", str(args.store.absolute())]
+                if profile_raw is not None:
+                    command.extend(["--managed-profile", str(args.managed_profile.absolute())])
+                subprocess.run(command, cwd=github, check=True)
+                if profile_raw is not None and regular_bytes(args.managed_profile) != profile_raw:
                     raise ContractError("freeze: 明示Profileがexport中に変更されました")
                 verify_sources(source_lock)
                 registered_task(root, args.owner, names)

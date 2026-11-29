@@ -90,6 +90,105 @@ class PostgresqlBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "限定Host"):
             host_adapter_command(bundle)
         self.assertFalse(run.exists())
+        from .offline_controller_bundle import offline_controller_command, offline_worker_command, offline_ready_command
+        from .database_proxy_bundle import proxy_command
+        for command in (offline_controller_command, offline_worker_command, offline_ready_command, proxy_command):
+            with self.subTest(command=command.__name__), self.assertRaisesRegex(ContractError, "PGで旧"):
+                command(bundle)
+
+    def test_case_aliases_cannot_include_old_helpers_or_managed_candidate(self):
+        bundle = self.fixture.freeze()
+        names = ("adapter/OFFLINE-CONTROLLER.JSON", "adapter/OFFLINE-CONTROLLER/old.jar",
+                 "adapter/PROXY.JSON", "adapter/PROXY/old.jar", "launch/MANAGED-SERVER-CANDIDATE.JSON")
+        for name in names:
+            target = bundle / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"old input")
+            self.rehash(bundle)
+            with self.subTest(name=name), self.assertRaisesRegex(ContractError, "旧C/W|旧managed"):
+                verify_bundle(bundle)
+            target.unlink()
+            if name.endswith("/old.jar"):
+                target.parent.rmdir()
+        self.rehash(bundle)
+        verify_bundle(bundle)
+
+    def test_unlisted_jar_is_rejected_from_profile_dli_and_remap_on_freeze(self):
+        jar = self.fixture.root / "sushieric-datamodel-mod-dev-old.jar"
+        jar.write_bytes(b"old library")
+        profiles = self.fixture.recipe["profiles"]
+        original = deepcopy(profiles)
+        argfiles = {Path(arg[1:]) for profile in profiles.values() for arg in profile["jvmArgs"] if arg.startswith("@")}
+        argfile_raw = {path: path.read_bytes() for path in argfiles}
+        config = Path(next(arg.split("=", 1)[1] for arg in profiles["server"]["jvmArgs"]
+                           if arg.startswith("-Dfabric.dli.config=")))
+        config_raw = config.read_bytes()
+        remap = self.fixture.root / "mutable-cache/remap.txt"
+        remap_raw = remap.read_bytes()
+        for source in ("profile", "dli", "remap"):
+            self.fixture.recipe["profiles"] = deepcopy(original)
+            config.write_bytes(config_raw)
+            remap.write_bytes(remap_raw)
+            for path, data in argfile_raw.items():
+                path.write_bytes(data)
+            if source == "profile":
+                for profile in self.fixture.recipe["profiles"].values():
+                    profile["classpath"].insert(0, str(jar))
+                    argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
+                    argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+            elif source == "dli":
+                config.write_text(config_raw.decode("utf-8") + "\ncommonProperties\n\tfabric.classPathGroups=" + str(jar) + "\n", encoding="utf-8")
+            else:
+                remap.write_bytes(remap_raw + os.pathsep.encode() + str(jar).encode())
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
+                self.fixture.freeze()
+
+    def test_rehashed_bundle_rejects_unlisted_jar_in_profile_dli_and_remap(self):
+        bundle = self.fixture.freeze()
+        target = bundle / "files/extra/old.jar"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"old library")
+        profile_path = bundle / "launch/profiles.json"
+        config = bundle / "launch/gameTest-launch.cfg"
+        remap = bundle / "launch/gameTest-remap-classpath.txt"
+        original = {path: path.read_bytes() for path in (profile_path, config, remap)}
+        for source in ("profile", "dli", "remap"):
+            for path, data in original.items():
+                path.write_bytes(data)
+            if source == "profile":
+                launch = json.loads(profile_path.read_bytes())
+                launch["profiles"]["gameTest"]["classpath"].insert(0, "files/extra/old.jar")
+                profile_path.write_bytes(canonical(launch))
+            elif source == "dli":
+                config.write_bytes(original[config] + b"\tfabric.classPathGroups=${bundle}/files/extra/old.jar\n")
+            else:
+                remap.write_bytes(original[remap] + os.pathsep.encode() + b"${bundle}/files/extra/old.jar")
+            self.rehash(bundle)
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
+                verify_bundle(bundle)
+
+    def test_swapped_core_module_and_publication_are_rejected_before_capture(self):
+        from .release_inputs import capture_release_inputs, verify_libraries
+        lock = deepcopy(self.lock)
+        index = next(i for i, entry in enumerate(lock["publications"]) if
+                     entry["coordinate"] == lock["librarySelection"]["combatCoreCoordinate"] and entry["extension"] == "jar")
+        lock["publications"][index], lock["postgresqlCoreModule"] = lock["postgresqlCoreModule"], lock["publications"][index]
+        path = self.fixture.root / "swapped.json"
+        path.write_bytes(canonical(lock))
+        destination = self.fixture.root / "rejected-capture"
+        for check in (lambda: verify_libraries(lock), lambda: verify_inputs(self.data, lock, self.sources),
+                      lambda: capture_release_inputs(self.lock, path, destination)):
+            with self.assertRaisesRegex(ContractError, "配置"):
+                check()
+        self.assertFalse(destination.exists())
+
+    def test_additional_core_module_requires_empty_classifier(self):
+        from .release_inputs import verify_libraries
+        lock = deepcopy(self.lock)
+        lock["postgresqlCoreModule"]["classifier"] = "runtime"
+        for check in (lambda: verify_libraries(lock), lambda: verify_inputs(self.data, lock, self.sources)):
+            with self.assertRaisesRegex(ContractError, "Core module"):
+                check()
 
     def test_fixed_origin_hash_version_and_mod_commit_mutations(self):
         for mutation in (
@@ -143,6 +242,47 @@ class PostgresqlBundleTests(unittest.TestCase):
             Path(module["path"]).write_bytes(b"changed module")
             with self.assertRaisesRegex(ContractError, "snapshot"):
                 builder.load_prepared(store, build_id, "task", "owner")
+
+    def test_pg_staged_freeze_exports_without_managed_candidate(self):
+        from .test_build_dev_runtime import build_dev_runtime as builder
+        from .task_maven import TaskMaven
+        task = self.fixture.root / "worktrees/task-pg"
+        github = task / ".github"
+        github.mkdir(parents=True)
+        store = self.fixture.store
+        store.mkdir()
+        self.fixture.recipe_path.write_bytes(canonical(self.fixture.recipe))
+        build_id = "b" * 32
+        state = dict(preparedVersion=1, state="PREPARED", buildId=build_id, taskId=task.name, owner="owner",
+            store=str(store), sourceLock=str(self.fixture.lock), sourceLockSha256=digest(self.fixture.lock.read_bytes()),
+            recipe=str(self.fixture.recipe_path), recipeSha256=digest(self.fixture.recipe_path.read_bytes()),
+            dataModelCoordinate=self.release.selected["dataModelCoordinate"], repos=[".github"])
+        builder.save_prepared(store, build_id, state)
+        TaskMaven(self.fixture.root).start(task.name, build_id, "owner", self.fixture.lock)
+        argv = ["build-dev-runtime.py", "freeze", "--task-root", str(task), "--owner", "owner",
+                "--store", str(store), "--prepared-id", build_id]
+        exported = []
+        def export(command, **kwargs):
+            self.assertNotIn("--managed-profile", command)
+            exported.append(freeze(self.fixture.recipe_path, self.fixture.lock, store))
+        with patch.object(builder, "__file__", str(github / "scripts/build-dev-runtime.py")), \
+                patch.object(subprocess, "run", side_effect=export), \
+                patch.object(builder, "registered_task", return_value={".github": {}}), \
+                patch.object(builder, "verify_sources"), \
+                patch.object(builder, "recorded_exporter", return_value=github / "scripts/export-dev-runtime.py"), \
+                patch.object(builder.TaskMaven, "succeed", return_value={"artifactId": "pg-bundle"}), \
+                patch.object(builder.sys, "argv", argv):
+            from .test_managed_profile import fixture as managed_fixture
+            candidate = self.fixture.root / "managed.json"
+            candidate.write_bytes(canonical(managed_fixture()[0]))
+            with patch.object(builder.sys, "argv", [*argv, "--managed-profile", str(candidate)]):
+                with self.assertRaisesRegex(ContractError, "旧managed候補"):
+                    builder.main()
+            self.assertFalse((store / ".prepared" / build_id / "consumed").exists())
+            self.assertFalse(exported)
+            builder.main()
+        self.assertEqual(1, len(exported))
+        self.assertEqual(3, verify_bundle(exported[0])["schemaVersion"])
 
     def test_rehashed_bundle_rejects_changed_source_or_old_helper(self):
         bundle = self.fixture.freeze()

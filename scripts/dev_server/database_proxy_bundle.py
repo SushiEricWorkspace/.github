@@ -168,7 +168,8 @@ def verify_proxy(root):
 def proxy_command(root):
     """実行先は固定bundleのJDKと専用mainのみ。秘密・要求本文を引数へ追加しない。"""
     from .runtime_bundle import verify_bundle
-    verify_bundle(root)
+    runtime = verify_bundle(root)
+    _require(runtime['schemaVersion'] != 3, 'PGで旧proxy helperは使用できません')
     value = verify_proxy(root)
     _require(value['platform'] == platform.system() and value['machine'] == platform.machine(),
              '作成OS/アーキテクチャが異なります')
