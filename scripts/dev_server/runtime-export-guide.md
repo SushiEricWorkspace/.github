@@ -48,7 +48,7 @@ Core非依存の旧Modは開発runtimeの対象外です。
 captureは既存gh認証でRelease添付原本を取得し、入力とのbyte一致とタグの最終commitを照合します。
 対象は正式版DataModel/Host 0.3.0・CombatCore 0.1.1以降の監査可能な版です。
 DataModel 0.2.0・CombatCore 0.1.0、正式/開発の混在、原本欠落・hash違い・タグ不一致を拒否します。
-検証済み6成果物と原本をtaskのUUID別Maven配下へコピーし、source lock v2をModへ渡します。
+検証済み成果物（従来6件、PG版はCore moduleを含む7件）と原本をtaskのUUID別Maven配下へコピーし、source lock v2をModへ渡します。
 Mod側はPR #630の確定実装を使用し、正式版の選択propertyと`runtimeSourceLock`でdescribe/exportします。
 正式版のhelper実行では`--manager`・`--with-core`を併用しません。
 Managerを登録したtaskは正式版経路の対象外です。Coreソース登録・再発行は不要です。
@@ -96,7 +96,8 @@ bundleの内部へ実行データを置けませんが、generation/runtimeの�
 新規freezeは全開発版の`recipeVersion: 2`/source lock v1、正式版の`recipeVersion: 3`/source lock v2を受け付け、`schemaVersion: 2`を出力します。
 正式版でもFabric/Loomの`development`は`true`です。
 DataModelのMod用JARとPOMは双方必須で、コンパイル前の`dependencyInputs`へSHA-256を記録します。
-正式版は6成果物と原本2件をすべてcompile前に固定し、recipeとsource lockの監査欄を照合します。
+正式版は全成果物と原本2件をすべてcompile前に固定し、recipeとsource lockの監査欄を照合します。
+PG版の識別と実行制限は[PG bundleガイド](postgresql-bundle-guide.md)を参照してください。
 bundle内の`inputs/source-lock.json`と`inputs/publications.json`へ由来を含めて保存し、bundle再検証で照合します。
 原本・成果物のbundle内パスは相対パスです。起動前の検証は固定byteだけで実行します。
 `sources`には`SushiEricDataModel`と`SushiEricServerMod`を含め、旧提供元名やキーを混在させません。

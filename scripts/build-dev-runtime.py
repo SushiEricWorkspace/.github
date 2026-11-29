@@ -79,6 +79,7 @@ def recipe_classpath(recipe: dict) -> list[str]:
 
 
 def save_prepared(store: Path, build_id: str, state: dict) -> Path:
+    from dev_server.release_inputs import publication_inputs
     directory = prepared_directory(store, build_id)
     _directory(directory.parent)
     directory.parent.mkdir(exist_ok=True)
@@ -89,7 +90,7 @@ def save_prepared(store: Path, build_id: str, state: dict) -> Path:
     files = [(Path(state["sourceLock"]), directory / "source-lock.json", state["sourceLockSha256"]),
              (Path(state["recipe"]), directory / "recipe.json", state["recipeSha256"])]
     files.extend((Path(item["path"]), directory / "publications" / f"{index:04d}-{Path(item['path']).name}",
-                  item["sha256"]) for index, item in enumerate(lock.get("publications", []) + lock.get("publicationEvidence", [])))
+                  item["sha256"]) for index, item in enumerate(publication_inputs(lock) + lock.get("publicationEvidence", [])))
     saved = []
     for source, destination, expected_hash in files:
         data = regular_bytes(source)
@@ -109,6 +110,7 @@ def save_prepared(store: Path, build_id: str, state: dict) -> Path:
 
 
 def load_prepared(store: Path, build_id: str, task_id: str, owner: str) -> tuple[dict, Path]:
+    from dev_server.release_inputs import publication_inputs
     if not re.fullmatch(r"[0-9a-f]{32}", build_id):
         raise ContractError("prepare: 準備IDは32桁のbuild IDが必要です")
     directory = prepared_directory(store, build_id)
@@ -131,14 +133,14 @@ def load_prepared(store: Path, build_id: str, task_id: str, owner: str) -> tuple
     if digest(canonical(lock)) != state["sourceLockSha256"]:
         raise ContractError("prepare: source lockのcanonical hashが一致しません")
     verify_sources(lock)
-    for item in lock.get("publications", []) + lock.get("publicationEvidence", []):
+    for item in publication_inputs(lock) + lock.get("publicationEvidence", []):
         if digest(regular_bytes(Path(item["path"]))) != item["sha256"]:
             raise ContractError("prepare: 公開物が準備後に変更されています")
     expected_files = [(lock_path, directory / "source-lock.json", state["sourceLockSha256"]),
                       (recipe_path, directory / "recipe.json", state["recipeSha256"])]
     expected_files.extend((Path(item["path"]), directory / "publications" /
                            f"{index:04d}-{Path(item['path']).name}", item["sha256"])
-                          for index, item in enumerate(lock.get("publications", []) + lock.get("publicationEvidence", [])))
+                          for index, item in enumerate(publication_inputs(lock) + lock.get("publicationEvidence", [])))
     expected_saved = [{"source": str(source), "path": str(saved), "sha256": expected_hash}
                       for source, saved, expected_hash in expected_files]
     if state.get("savedFiles") != expected_saved:
@@ -193,7 +195,7 @@ def main():
     parser.add_argument("--with-core", action="store_true", help="Coreを検証・発行する。Modへ未接続の依存を追加はしない")
     parser.add_argument("--managed-profile", type=Path, help="通常M用exact Profileの明示候補。承認はsuperviseで別途指定")
     parser.add_argument("--prepared-id", help="freezeするprepareのbuild ID")
-    parser.add_argument("--release-input-lock", type=Path, help="Release原本と取得済み6成果物を含む正式監査入力")
+    parser.add_argument("--release-input-lock", type=Path, help="Release原本と取得済み全成果物を含む正式監査入力")
     args = parser.parse_args()
     if args.release_input_lock is not None and (args.manager or args.with_core or args.stage == "freeze"):
         raise ContractError("release: 正式版監査入力はprepare/一括実行で指定し、manager/with-coreと併用しません")

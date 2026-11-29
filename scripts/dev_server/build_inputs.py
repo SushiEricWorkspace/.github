@@ -98,4 +98,6 @@ def portable_lock(lock: dict) -> dict:
         result.update(librarySelection=lock["librarySelection"],
                       publicationEvidence=[portable_publication(entry) for entry in lock["publicationEvidence"]],
                       publications=[portable_publication(entry) for entry in lock["publications"]])
+        if "postgresqlCoreModule" in lock:
+            result["postgresqlCoreModule"] = portable_publication(lock["postgresqlCoreModule"])
     return result
