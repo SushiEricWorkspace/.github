@@ -83,6 +83,18 @@ def run(args):
     if len(own) != 1: raise RuntimeError("正式Data JARが一意ではありません")
     classpath = [own[0], *[p for p in jars if p != own[0]]]
     host_files = {str(p): digest(p.read_bytes()) for p in [args.java, *classpath]}
+    artifact_id = digest(args.host_archive.read_bytes())
+    if args.bundle is not None:
+        from dev_server.runtime_bundle import verify_bundle
+        manifest = verify_bundle(args.bundle)
+        artifact_id = manifest["artifactId"]
+        args.java = args.bundle / "jdk/bin/java.exe"
+        from dev_server.database_adapter import verify_host_adapter
+        adapter = verify_host_adapter(args.bundle)
+        classpath = [args.bundle / name for name in adapter["classpath"]]
+        selected = [args.java, *classpath, args.bundle / "adapter/PostgresAllocationSession.java",
+                    args.bundle / "adapter/PostgresRuntimeCli.java"]
+        host_files = {str(p): digest(p.read_bytes()) for p in selected}
     print("固定PG bin/lib/shareと正式Host入力: 照合済み", flush=True)
     vault = root / "vault"
     vault.mkdir()
@@ -178,10 +190,11 @@ def run(args):
                 secretRoot=str(vault), secretFile=str(secret), passfile=str(passfile))
         profiles = dict(admin=profile("allocation_admin", "postgres", "admin"),
                         maintenance=profile("allocation_maintenance", "allocation_new", "maintenance"))
-        backend = PostgresqlBackend(artifact_id=digest(args.host_archive.read_bytes()), tools=tools, profiles=profiles,
+        backend = PostgresqlBackend(artifact_id=artifact_id, tools=tools, profiles=profiles,
             java=args.java, classpath=classpath, host_files=host_files, settings_root=settings,
             data_roots=[manager, data, distribution], connection_reference="fixture", owner_role="allocation_owner",
-            runtime_role="allocation_game", model_runtime=dict(gav=release["dataModel"]["coordinate"], sha256=release["dataModel"]["sha256"][".jar"]))
+            runtime_role="allocation_game", model_runtime=dict(gav=release["dataModel"]["coordinate"], sha256=release["dataModel"]["sha256"][".jar"]),
+            session_source=args.bundle / "adapter/PostgresAllocationSession.java" if args.bundle else None)
         control = PostgresqlAllocation(registry, backend)
         target = {name: str(uuid.uuid4()) for name in ("deploymentUuid", "databaseUuid", "worldUuid", "generation")}
         request = dict(format=1, purpose="NEW_GAME", operationId=str(uuid.uuid4()), target=target, snapshotSha256=None,
@@ -299,6 +312,15 @@ def run(args):
                     process.stdin.close()
                     process.stdout.close()
                     for reader in threads: reader.join(timeout=1)
+        if args.restore_adopt:
+            bootstrap("""INSERT INTO players VALUES('00000000-0000-0000-0000-000000000148');
+              INSERT INTO transactions(request_id,request_sha256,occurred_at_epoch_second,occurred_at_nano,kind,state)
+                VALUES('00000000-0000-0000-0000-000000000148',repeat('a',64),1,0,'MONEY','PREPARED');
+              INSERT INTO transaction_players(transaction_id,player_uuid,player_name)
+                VALUES(1,'00000000-0000-0000-0000-000000000148','fixture');
+              INSERT INTO money_entries VALUES(1,'00000000-0000-0000-0000-000000000148','ADMIN_ADD',1,false,1);
+              UPDATE transactions SET state='COMMITTED' WHERE transaction_id=1;
+              SELECT setval('transactions_transaction_id_seq',42,true);""", "allocation_new")
         java_fixture("snapshot", settings / (request["operationId"] + "-prepare.json"), source_shop, media_fixture, True)
         print("公開writer正常点→公開SnapshotHost＋実pg_dumpのsnapshot: 成功", flush=True)
         snapshot_hash = (media_fixture / "snapshot.sha256").read_text()
@@ -311,8 +333,8 @@ def run(args):
         restore_world = Path(restore_request["worldRoot"])
         restore_world.mkdir(parents=True)
         make_private(restore_world, directory=True)
-        target_shop = restore_world.parent / "shop_data"
-        target_shop.mkdir()
+        target_shop = restore_world.parent / ("config/SushiEricServerMod/shop_data" if args.restore_adopt else "shop_data")
+        target_shop.mkdir(parents=True)
         make_private(target_shop, directory=True)
         restore_profiles = dict(admin=profiles["admin"], maintenance=profile("restore_maintenance", "allocation_restore", "restore"))
         restore_raw = canonical(restore_request)
@@ -337,21 +359,32 @@ def run(args):
         restore_backend = PostgresqlBackend(artifact_id=backend.artifact_id, tools=tools, profiles=restore_profiles, java=args.java,
             classpath=classpath, host_files=host_files, settings_root=settings, data_roots=[manager, data, distribution],
             connection_reference="fixture", owner_role="restore_owner", runtime_role="restore_game", model_runtime=backend.model_runtime,
-            restore_settings=restore_settings)
+            restore_settings=restore_settings,
+            session_source=args.bundle / "adapter/PostgresAllocationSession.java" if args.bundle else None)
         restore_control = PostgresqlAllocation(registry, restore_backend)
-        with restore_control.allocate(token, restore_raw, restore_cap_raw, digest(restore_cap_raw),
-                capacity_approval=approval, deadline=time.monotonic() + 90) as restore_receipt:
-            result_record["restoreEmpty"] = restore_receipt
-            if bootstrap("SELECT to_regclass('public.flyway_schema_history') IS NULL AND to_regclass('public.database_identity') IS NULL;", "allocation_restore") != "t":
-                raise RuntimeError("RESTORE_EMPTYを初期化してしまいました")
-            try: restore_backend.adopt({})
-            except NotImplementedError: result_record["mediaAdoptRejected"] = True
-            else: raise RuntimeError("媒体なしでadoptを受け付けました")
-        try:
+        if args.restore_adopt:
+            if args.bundle is None: raise RuntimeError("S5受入には正式bundleが必要です")
+            from dev_server.postgresql_restore_fixture import accept_restore
+            accept_restore(args, registry, token, restore_backend, restore_request, restore_raw,
+                restore_cap_raw, approval, bootstrap, result_record, profile, protect, classpath)
+            result_record["realSnapshotSha256"] = snapshot_hash
+            (root / "acceptance.json").write_bytes(canonical(result_record))
+            return
+        else:
             with restore_control.allocate(token, restore_raw, restore_cap_raw, digest(restore_cap_raw),
-                    capacity_approval=approval, deadline=time.monotonic() + 30):
-                raise AssertionError("close後のRESTORE_EMPTYを再使用しました")
-        except (ValueError, RuntimeError): result_record["closedRestoreRejected"] = True
+                    capacity_approval=approval, deadline=time.monotonic() + 90) as restore_receipt:
+                result_record["restoreEmpty"] = restore_receipt
+                if bootstrap("SELECT to_regclass('public.flyway_schema_history') IS NULL AND to_regclass('public.database_identity') IS NULL;", "allocation_restore") != "t":
+                    raise RuntimeError("RESTORE_EMPTYを初期化してしまいました")
+                try: restore_backend.adopt({})
+                except NotImplementedError: result_record["mediaAdoptRejected"] = True
+                else: raise RuntimeError("媒体なしでadoptを受け付けました")
+        if not args.restore_adopt:
+            try:
+                with restore_control.allocate(token, restore_raw, restore_cap_raw, digest(restore_cap_raw),
+                        capacity_approval=approval, deadline=time.monotonic() + 30):
+                    raise AssertionError("close後のRESTORE_EMPTYを再使用しました")
+            except (ValueError, RuntimeError): result_record["closedRestoreRejected"] = True
         result_record["realSnapshotSha256"] = snapshot_hash
         print("実snapshotから公開RestoreHostの空割当・session close・再使用拒否: 成功", flush=True)
         failure_profile = profile("failure_maintenance", "allocation_failure", "failure")
@@ -385,6 +418,7 @@ def run(args):
         print("実認証失敗の非対話終端・失敗DB/元要求/予約保持: 成功", flush=True)
         (root / "acceptance.json").write_bytes(canonical(result_record))
         print("NEW_GAME公開CLI・初回identity/由来・CONNECT遮断・同target再使用拒否: 成功", flush=True)
+
     finally:
         if started or (data / "postmaster.pid").exists():
             command([binary / "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "-t", "30", "stop"])
@@ -400,4 +434,6 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--prepared-tools", type=Path)
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--restore-adopt", action="store_true", help="S5の限定全体復元fixtureも実行する")
     run(parser.parse_args())

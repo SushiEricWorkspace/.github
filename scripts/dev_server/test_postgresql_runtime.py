@@ -137,6 +137,33 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
             return {r["reference"] for r in connection.execute("SELECT reference FROM reservations WHERE operation=?",
                 (self.request["operationId"],))}
 
+    def test_adopted_restore_receipt_prepares_and_admits_initial_saved_state(self):
+        journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
+        receipt = json.loads((journal / "receipt.json").read_bytes())
+        self.request.update(purpose="RESTORE_EMPTY", snapshotSha256="b"*64)
+        raw = canonical(self.request)
+        metadata = {k:self.request[k] for k in ("purpose","operationId","target","snapshotSha256")}
+        metadata["requestSha256"] = digest(raw)
+        capacity = json.loads((journal / "capacity.json").read_bytes())
+        capacity["operation"] = metadata
+        cap = canonical(capacity)
+        receipt.update(state="ADOPTED", operation=metadata, capacityConfirmationSha256=digest(cap))
+        self.backend.state["phase"] = dict(type="game_saved")
+        receipt["data"]["status"]["state"] = deepcopy(self.backend.state)
+        adopted = canonical(receipt)
+        (journal / "request.json").write_bytes(raw)
+        (journal / "capacity.json").write_bytes(cap)
+        (journal / "adopted-receipt.json").write_bytes(adopted)
+        fingerprint = digest(canonical(dict(requestSha256=digest(raw),token=self.token,capacityConfirmationSha256=digest(cap))))
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET command='pg-allocate-RESTORE_EMPTY',fingerprint=?,response=? WHERE id=?",
+                (fingerprint,json.dumps(dict(receiptSha256=digest(adopted),journal=str(journal),receiptFile="adopted-receipt.json")),self.request["operationId"]))
+        shop = self.destination / "config/SushiEricServerMod/shop_data"
+        shop.mkdir(parents=True)
+        self.assertTrue(self.prepare()["prepared"])
+        self.assertEqual("game_saved",self.pg.stopped(self.row(),self.destination,time.monotonic()+20)["phase"]["type"])
+        self.assertEqual({"pg-database:fixture_cluster:fixture_db"},self.references())
+
     def test_prepare_consumes_only_generation_and_completed_reply_is_read_back(self):
         result = self.prepare()
         self.assertTrue(result["prepared"])

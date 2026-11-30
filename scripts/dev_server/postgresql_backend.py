@@ -1,6 +1,6 @@
 """固定libpqとData公開Hostだけを呼ぶ割当backend。任意SQL/CLIの公開入口は作らない。"""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 import json
 import os
@@ -367,6 +367,8 @@ class PostgresqlBackend:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=env, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             self._restore_process = process
+            self._adopted = None
+            self._adopt_attempted = False
             result = Queue()
             def read():
                 try: result.put(process.stdout.readline(1048578))
@@ -378,6 +380,8 @@ class PostgresqlBackend:
                 except Empty: raise TimeoutError("RestoreHostの受付期限を超過しました") from None
                 require(0 < len(raw) <= 1048576 and raw.endswith(b"\n"), "RestoreHostの受付は未確定です")
                 receipt = json.loads(raw)
+                require(type(receipt) is dict and "error" not in receipt, "RestoreHostが受付を拒否しました")
+                self._restore_receipt_hash = digest(raw[:-1])
                 require(receipt["purpose"] == "RESTORE_EMPTY" and receipt["snapshotSha256"] == request["snapshotSha256"]
                         and receipt["operationId"] == request["operationId"]
                         and receipt["requestSha256"] == metadata["requestSha256"]
@@ -397,10 +401,51 @@ class PostgresqlBackend:
                     except (OSError, subprocess.TimeoutExpired):
                         process.kill()
                 process.wait()
-                process.stdin.close()
+                with suppress(OSError): process.stdin.close()
                 process.stdout.close()
                 reader.join(timeout=1)
+                if hasattr(self, "_adopt_reader"): self._adopt_reader.join(timeout=1)
 
-    def adopt(self, evidence):
-        """#54の媒体copy/restoreの実接続前にadoptを偽装しない。"""
-        raise NotImplementedError("#54媒体の実接続前のadopt/restore/reset/templateは未対応です")
+    def adopt(self, evidence, *, deadline=None):
+        """限定媒体callerの完了証拠だけを、保持中の同一sessionへ一度渡す。"""
+        if deadline is None:
+            raise NotImplementedError("媒体完了と同一sessionの期限を指定しないadoptは未対応です")
+        self._verify_files()
+        require(time.monotonic() < deadline, "adopt期限を超過しました")
+        process = self._restore_process
+        require(process.poll() is None and not self._adopt_attempted, "終了済み又はadopt試行済みのsessionです")
+        fields(evidence, {"receiptSha256", "archiveSha256", "wholeDatabase", "contents", "permissions",
+                          "pgRestoreVersion", "toolResultSha256"})
+        require(evidence["receiptSha256"] == self._restore_receipt_hash
+                and all(evidence[k] == "COMPLETE" for k in ("wholeDatabase", "contents", "permissions"))
+                and evidence["pgRestoreVersion"] == self.restore_settings["runtime"]["pgRestoreVersion"],
+                "実完了の同じRestore証拠が必要です")
+        from .mod_control_wire import _hash
+        for k in ("receiptSha256", "archiveSha256", "toolResultSha256"): _hash(evidence[k])
+        command = b"adopt " + canonical(evidence) + b"\n"
+        require(len(command) <= 65536, "adopt証拠が上限を超えています")
+        self._adopt_attempted = True
+        process.stdin.write(command)
+        process.stdin.flush()
+        result = Queue()
+        reader = Thread(target=lambda: result.put(process.stdout.readline(1048578)), daemon=True)
+        self._adopt_reader = reader
+        reader.start()
+        try:
+            try: raw = result.get(timeout=max(.001, deadline - time.monotonic()))
+            except Empty: raise TimeoutError("adopt応答は未確定です") from None
+            require(0 < len(raw) <= 1048576 and raw.endswith(b"\n"), "adopt応答は未確定です")
+            state = json.loads(raw)
+            require(type(state) is dict and "error" not in state,
+                    "adoptを拒否しました (RESTORE_ACL)" if type(state) is dict and state.get("error") == "RESTORE_ACL"
+                    else "adoptが成功しませんでした")
+            require(state["binding"] == self.restore_settings["target"]["binding"]
+                    and state["phase"]["type"] == "game_saved"
+                    and state["phase"]["adoption"]["preparationSha256"] == self._restore_receipt_hash,
+                    "adopt正常記録と元target/receiptが一致しません")
+            require(process.poll() is None and time.monotonic() < deadline, "adopt保持sessionの終了又は期限超過です")
+            self._adopted = dict(status=dict(sha256=digest(raw[:-1]), state=state), evidence=deepcopy(evidence))
+            return deepcopy(self._adopted)
+        finally:
+            # 期限時も再送せず、外側の_restoreが本人processを閉じて原本を保持する。
+            reader.join(timeout=0)

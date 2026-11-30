@@ -38,6 +38,67 @@ class BackendTests(unittest.TestCase):
         self.request = dict(artifactId="a" * 64, databaseName=self.profile["connection"]["database"],
             maintenanceRole=self.profile["connection"]["role"], ownerRole="owner", runtimeRole="game", purpose="NEW_GAME")
 
+    def adopt_fixture(self):
+        b = self.backend
+        b._restore_receipt_hash = "a"*64
+        b._adopt_attempted = False
+        b._adopted = None
+        binding = dict(world="fixed-target-fixture")
+        b.restore_settings = dict(target=dict(binding=binding),runtime=dict(pgRestoreVersion="18.7"))
+        state = dict(binding=binding,phase=dict(type="game_saved",adoption=dict(preparationSha256="a"*64)))
+        process = SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(canonical(state)+b"\n"),poll=Mock(return_value=None))
+        b._restore_process = process
+        evidence = dict(receiptSha256="a"*64,archiveSha256="b"*64,wholeDatabase="COMPLETE",contents="COMPLETE",
+            permissions="COMPLETE",pgRestoreVersion="18.7",toolResultSha256="c"*64)
+        return process,evidence
+
+    def test_adopt_uses_same_session_and_rejects_second_attempt(self):
+        process,evidence = self.adopt_fixture()
+        result = self.backend.adopt(evidence,deadline=time.monotonic()+5)
+        self.assertEqual("game_saved",result["status"]["state"]["phase"]["type"])
+        first = process.stdin.getvalue()
+        self.assertEqual(b"adopt "+canonical(evidence)+b"\n",first)
+        with self.assertRaises(ContractError):self.backend.adopt(evidence,deadline=time.monotonic()+5)
+        self.assertEqual(first,process.stdin.getvalue())
+
+    def test_out_of_order_permissions_or_foreign_receipt_rejects_before_ipc(self):
+        for mode in ("permissions","receiptSha256"):
+            with self.subTest(mode=mode):
+                process,evidence = self.adopt_fixture()
+                evidence[mode] = "PENDING" if mode=="permissions" else "d"*64
+                with self.assertRaises(ContractError):self.backend.adopt(evidence,deadline=time.monotonic()+5)
+                self.assertEqual(b"",process.stdin.getvalue())
+                self.assertFalse(self.backend._adopt_attempted)
+
+    def test_ended_session_or_expired_deadline_rejects_before_ipc(self):
+        for mode in ("ended","expired"):
+            process,evidence = self.adopt_fixture()
+            if mode=="ended":process.poll.return_value=3
+            with self.subTest(mode=mode),self.assertRaises(ContractError):
+                self.backend.adopt(evidence,deadline=time.monotonic()+(-1 if mode=="expired" else 5))
+            self.assertEqual(b"",process.stdin.getvalue())
+
+    def test_missing_adopt_response_is_unknown_and_cannot_be_resent(self):
+        process,evidence = self.adopt_fixture()
+        process.stdout = io.BytesIO()
+        with self.assertRaises(ContractError):self.backend.adopt(evidence,deadline=time.monotonic()+5)
+        self.assertTrue(self.backend._adopt_attempted)
+        self.assertIsNone(self.backend._adopted)
+        first = process.stdin.getvalue()
+        with self.assertRaises(ContractError):self.backend.adopt(evidence,deadline=time.monotonic()+5)
+        self.assertEqual(first,process.stdin.getvalue())
+
+    def test_adopt_acl_error_is_classified_without_echoing_other_diagnostics(self):
+        for code in ("RESTORE_ACL","fixture-secret"):
+            process,evidence = self.adopt_fixture()
+            process.stdout = io.BytesIO(canonical(dict(error=code))+b"\n")
+            with self.subTest(code=code),self.assertRaises(ContractError) as caught:
+                self.backend.adopt(evidence,deadline=time.monotonic()+5)
+            self.assertNotIn("fixture-secret",str(caught.exception))
+            self.assertEqual(code=="RESTORE_ACL","RESTORE_ACL" in str(caught.exception))
+            self.assertTrue(self.backend._adopt_attempted)
+            self.assertIsNone(self.backend._adopted)
+
     def test_child_environment_does_not_inherit_pg_or_java_or_credentials(self):
         with patch.dict(os.environ, {"PGHOST": "injected", "GITHUB_TOKEN": "fixture-secret", "JAVA_TOOL_OPTIONS": "injected"}):
             env = child_environment(Path(self.prefix + "/approved"))

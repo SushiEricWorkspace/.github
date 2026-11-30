@@ -39,14 +39,18 @@ class PostgresqlRuntime:
         with self.registry.transaction(read_only=True) as connection:
             record = connection.execute("SELECT * FROM runtime_operations WHERE id=?", (operation,)).fetchone()
             require(record is not None and record["status"] == "COMPLETED"
-                    and record["command"] == "pg-allocate-NEW_GAME", "完了したNEW_GAME割当が必要です")
+                    and record["command"] in {"pg-allocate-NEW_GAME", "pg-allocate-RESTORE_EMPTY"}, "完了した割当が必要です")
             response = json.loads(record["response"])
         require(response["journal"] == str(journal), "割当journal参照が変更されました")
-        raw = regular_bytes(journal / "receipt.json")
+        name = response.get("receiptFile", "receipt.json")
+        require(name in {"receipt.json", "adopted-receipt.json"}, "未対応のreceipt参照です")
+        raw = regular_bytes(journal / name)
         require(digest(raw) == response["receiptSha256"], "元割当receiptが変更されました")
         receipt = json.loads(raw)
-        require(receipt["state"] == "INITIALIZED" and receipt["operation"]["purpose"] == "NEW_GAME",
-                "NEW_GAMEの初期化receiptが必要です")
+        require((receipt["state"], receipt["operation"]["purpose"]) in
+                {("INITIALIZED", "NEW_GAME"), ("ADOPTED", "RESTORE_EMPTY")}
+                and record["command"] == "pg-allocate-" + receipt["operation"]["purpose"],
+                "初期化又は採用完了receiptが必要です")
         request, metadata = allocation_request(regular_bytes(journal / "request.json"))
         require(metadata == receipt["operation"] and digest(regular_bytes(journal / "capacity.json")) == receipt["capacityConfirmationSha256"],
                 "割当の元要求/容量が変更されています")
@@ -91,10 +95,11 @@ class PostgresqlRuntime:
             token=token, capacityConfirmationSha256=receipt["capacityConfirmationSha256"])))
         allocated = connection.execute("SELECT * FROM runtime_operations WHERE id=?", (operation,)).fetchone()
         journal = self.registry.root / "manager/operations" / ("pg-" + operation)
-        require(allocated is not None and allocated["command"] == "pg-allocate-NEW_GAME"
+        require(allocated is not None and allocated["command"] == "pg-allocate-" + request["purpose"]
                 and allocated["instance"] == token["instanceId"] and allocated["fingerprint"] == fingerprint
                 and allocated["status"] == "COMPLETED"
-                and json.loads(allocated["response"]) == dict(receiptSha256=digest(canonical(receipt)), journal=str(journal)),
+                and json.loads(allocated["response"]) == dict(receiptSha256=digest(canonical(receipt)), journal=str(journal),
+                    **({"receiptFile": "adopted-receipt.json"} if receipt["state"] == "ADOPTED" else {})),
                 "元の完了済み割当/receipt参照が変更されました")
         references = {"pg-database:" + self.capacity_approval["cluster_reference"] + ":" + request["databaseName"]}
         if generation_held:
@@ -179,7 +184,8 @@ class PostgresqlRuntime:
                 write(generation, "eula.txt", b"eula=true\n")
                 write(generation, "config/SushiEricServerMod/management/config.yml", f"port: {declaration['ports']['management']}\n".encode())
                 shop = generation / "config/SushiEricServerMod/shop_data"
-                storage.mkdir(shop)
+                if request["purpose"] == "NEW_GAME": storage.mkdir(shop)
+                else: require(shop.is_dir(), "採用済みshopがありません")
                 settings = dict(format=1, connectionReference=self.backend.connection_reference, **request["target"],
                     worldRoot=request["worldRoot"], ownershipDirectory=request["ownershipDirectory"], operationId=allocation,
                     requestSha256=receipt["operation"]["requestSha256"], capacityConfirmationSha256=receipt["capacityConfirmationSha256"],
@@ -188,7 +194,8 @@ class PostgresqlRuntime:
                 approve_settings(canonical(lookup), digest(canonical(lookup)), binding=receipt["data"]["status"]["state"]["binding"],
                     connection=self.game["connection"], data_roots=[self.registry.root])
                 observed = self.backend.runtime_host("probe", lookup, deadline=deadline)
-                require(observed["phase"]["type"] == "new_game" and observed == receipt["data"]["status"]["state"], "初回記録が変更されています")
+                require(observed["phase"]["type"] == ("new_game" if request["purpose"] == "NEW_GAME" else "game_saved")
+                        and observed == receipt["data"]["status"]["state"], "初回記録が変更されています")
                 self._capacity(request, receipt, deadline)
                 self._catalog(request, receipt, deadline)
                 require(verify_bundle(generation / "runtime") == manifest, "配置したruntimeが元bundleと一致しません")
@@ -263,7 +270,8 @@ class PostgresqlRuntime:
         if state["phase"]["type"] == "new_game":
             require(state == receipt["data"]["status"]["state"], "初回記録が元割当から変更されました")
         else:
-            require(state["stateRevision"] > receipt["data"]["status"]["state"]["stateRevision"],
+            require((receipt["state"] == "ADOPTED" and state == receipt["data"]["status"]["state"])
+                    or state["stateRevision"] > receipt["data"]["status"]["state"]["stateRevision"],
                     "正常保存のrevisionが進んでいません")
         if capacity:
             self._capacity(request, receipt, deadline)

@@ -74,10 +74,15 @@ class PostgresqlAllocation:
         return verify_capacity(raw, sha, operation=metadata, now_ms=int(time.time() * 1000), **approval)
 
     @contextmanager
-    def allocate(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline):
-        """独立承認→Registry予約→DB作成→公開Data→前後照合→不変receipt。再試行しない。"""
+    def allocate(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline, confirm_adoption=None):
+        """独立承認→Registry予約→DB作成→公開Data→前後照合→不変receipt。再試行しない。
+
+        confirm_adoptionはRESTORE_EMPTY採用後、3予約を保持したまま最終receiptを確認する。
+        例外時は正常確定・cluster解放を行わず、予約とtargetを保持する。
+        """
         request, metadata = allocation_request(request_raw)
         token, approval = deepcopy(token), deepcopy(capacity_approval)
+        require(confirm_adoption is None or request["purpose"] == "RESTORE_EMPTY", "採用確認はRESTORE_EMPTY専用です")
         require(type(deadline) in (int, float) and math.isfinite(deadline) and time.monotonic() < deadline, "割当期限が必要です")
         self.backend.approve(request, metadata=metadata, capacity_hash=capacity_sha256,
                              data_roots=[self.registry.root, request["worldRoot"], request["ownershipDirectory"]], deadline=deadline)
@@ -132,6 +137,7 @@ class PostgresqlAllocation:
                 plain_path(owner)
                 if not owner.exists():
                     storage.mkdir(owner)
+                adopted = None
                 with self.backend.initialize(request, metadata, capacity_sha256, journal, deadline=deadline) as data:
                     storage.write(journal / "data.json", canonical(data))
                     after = self.backend.observe(request, deadline=deadline)
@@ -155,6 +161,8 @@ class PostgresqlAllocation:
                     require(time.monotonic() < deadline, "割当期限を超過しました")
                     yield json.loads(raw)
                     self.backend.check_session(request)
+                    if request["purpose"] == "RESTORE_EMPTY":
+                        adopted = getattr(self.backend, "_adopted", None)
                 require(regular_bytes(journal / "receipt.json") == raw, "保持中に割当receiptが変更されました")
                 require(time.monotonic() < deadline, "割当期限を超過しました")
                 self.backend.verify_placement(approval["placements"], deadline=deadline)
@@ -164,12 +172,32 @@ class PostgresqlAllocation:
                 require(final["runtimeConnect"] is False, "scope終了時にゲームroleのCONNECTが開いています")
                 self._capacity(capacity_raw, capacity_sha256, metadata, approval)
                 require(time.monotonic() < deadline, "割当期限を超過しました")
+                require(confirm_adoption is None or adopted is not None, "採用確認に正常なadopt結果が必要です")
+                response = dict(receiptSha256=digest(raw), journal=str(journal))
+                if adopted is not None:
+                    adopted_receipt = dict(receipt, state="ADOPTED", data=dict(data, **adopted))
+                    adopted_raw = canonical(adopted_receipt)
+                    storage.write(journal / "adopted-receipt.json", adopted_raw)
+                    require(regular_bytes(journal / "adopted-receipt.json") == adopted_raw, "採用receiptが変更されました")
+                    adopted_response = dict(receiptSha256=digest(adopted_raw), journal=str(journal),
+                                            receiptFile="adopted-receipt.json")
+                    # 最終readback用の参照だけを準備する。3予約とpendingはまだ解放しない。
+                    with self.registry.transaction() as connection:
+                        self._row(connection, token, row)
+                        staged = self._operation(connection, operation, fingerprint, "ALLOCATED", token, {cluster, database, generation})
+                        require(json.loads(staged["response"]) == response, "元のreceipt参照が変更されました")
+                        connection.execute("UPDATE runtime_operations SET response=? WHERE id=?",
+                                           (canonical(adopted_response).decode(), operation))
+                    response = adopted_response
+                    if confirm_adoption is not None:
+                        confirm_adoption()
                 with self.registry.transaction() as connection:
                     self._row(connection, token, row)
                     recorded = self._operation(connection, operation, fingerprint, "ALLOCATED", token, {cluster, database, generation})
-                    require(json.loads(recorded["response"])["receiptSha256"] == digest(raw), "元のreceipt参照が変更されました")
+                    require(json.loads(recorded["response"]) == response, "元のreceipt参照が変更されました")
+                    require(time.monotonic() < deadline, "割当の正常確定前に期限を超過しました")
                     connection.execute("UPDATE runtime_operations SET status=? WHERE id=?",
-                        ("COMPLETED" if request["purpose"] == "NEW_GAME" else "CLOSED_RETAINED", operation))
+                        ("COMPLETED" if request["purpose"] == "NEW_GAME" or adopted is not None else "CLOSED_RETAINED", operation))
                     connection.execute("DELETE FROM reservations WHERE operation=? AND reference=?", (operation, cluster))
                     connection.execute("UPDATE instances SET pending=pending-1 WHERE id=?", (token["instanceId"],))
                 completed = True
@@ -188,6 +216,8 @@ class PostgresqlAllocation:
                     and row["status"] in ("ALLOCATED", "COMPLETED", "CLOSED_RETAINED"),
                     "未確定の割当はreadback成功にできません")
             response = json.loads(row["response"])
-        raw = regular_bytes(Path(response["journal"]) / "receipt.json")
+        name = response.get("receiptFile", "receipt.json")
+        require(name in {"receipt.json", "adopted-receipt.json"}, "未対応のreceipt参照です")
+        raw = regular_bytes(Path(response["journal"]) / name)
         require(digest(raw) == response["receiptSha256"], "記録済みreceiptが変更されています")
         return json.loads(raw)
