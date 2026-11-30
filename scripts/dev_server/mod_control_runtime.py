@@ -14,15 +14,18 @@ from . import mod_control_operations as operations
 from . import mod_control_wire as wire
 from . import storage
 from .build_inputs import canonical, digest, regular_bytes
-from .local_ipc import MAX_MESSAGE, decode, plain_path, require_private
+from .local_ipc import decode, plain_path, require_private
 from .mod_control_startup import _Startup, _admission, _change
 from .mod_control_transport import ModControlTransport, _WindowsNative
 from .registry import RegistryError, fields, identifier, require
 from .runtime_bundle import _read_managed_profile, _expand_managed_launch, verify_bundle, require_data_generation
 
 
+MAX_APPROVAL = wire.MAX_BODY_V3
+
+
 def approved_input(path, expected_hash, root, inventory):
-    """privateな同handle/fdから64KiBまで読み、独立承認hashとinventoryへ結束する。"""
+    """privateな同handle/fdからwire3 body上限まで読み、独立承認hashとinventoryへ結束する。"""
     wire._hash(expected_hash)
     require(path.is_absolute(), "INVALID_INPUT", "承認入力は絶対pathが必要です")
     plain_path(path)
@@ -40,8 +43,8 @@ def approved_input(path, expected_hash, root, inventory):
             handles.append(handle)
             native.private(handle)
             before = native.metadata(handle)
-            require(0 < before[1] <= MAX_MESSAGE, "INVALID_INPUT", "承認入力の長さが上限外です")
-            buffer = ctypes.create_string_buffer(MAX_MESSAGE + 1)
+            require(0 < before[1] <= MAX_APPROVAL, "INVALID_INPUT", "承認入力の長さが上限外です")
+            buffer = ctypes.create_string_buffer(MAX_APPROVAL + 1)
             count = ctypes.c_uint32()
             native.check(native.kernel.ReadFile(handle, buffer, len(buffer), ctypes.byref(count), None))
             raw = buffer.raw[:count.value]
@@ -61,15 +64,15 @@ def approved_input(path, expected_hash, root, inventory):
             handles.append(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=handles[-1]))
             before = os.fstat(handles[-1])
             require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_uid == os.getuid()
-                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= MAX_MESSAGE,
+                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= MAX_APPROVAL,
                     "INVALID_INPUT", "承認入力はprivateな有限の通常fileが必要です")
-            raw = os.read(handles[-1], MAX_MESSAGE + 1)
+            raw = os.read(handles[-1], MAX_APPROVAL + 1)
             require(len(raw) == before.st_size and os.fstat(handles[-1]) == before,
                     "INVALID_INPUT", "承認入力が変更されました")
         finally:
             for handle in reversed(handles):
                 os.close(handle)
-    require(0 < len(raw) <= MAX_MESSAGE and wire.sha256(raw) == expected_hash,
+    require(0 < len(raw) <= MAX_APPROVAL and wire.sha256(raw) == expected_hash,
             "INVALID_INPUT", "承認入力の長さ・原hashが一致しません")
     value = decode(raw)
     fields(value, {"managementRoot", "instances"})
@@ -78,7 +81,10 @@ def approved_input(path, expected_hash, root, inventory):
     allowed = {item["instanceId"] for item in inventory["instances"]}
     result = {}
     for item in value["instances"]:
-        fields(item, {"instanceId", "artifactId", "runtimeManifestHash", "expectedEvidence"})
+        keys = {"instanceId", "artifactId", "runtimeManifestHash", "expectedEvidence"}
+        fields(item, keys | ({"nativeClosure"} if "nativeClosure" in item else set()))
+        require("nativeClosure" not in item or type(item["nativeClosure"]) is dict,
+                "INVALID_INPUT", "独立native閉包の承認が不正です")
         require(item["instanceId"] in allowed and item["instanceId"] not in result,
                 "INVALID_INPUT", "承認instanceが不正または重複しています")
         wire._hash(item["artifactId"])
@@ -140,12 +146,24 @@ class ManagedRuntime:
         item = self.approvals.get(row["id"])
         require(item is not None, "PROFILE_REQUIRED", "通常起動の独立承認入力がありません")
         manifest = verify_bundle(generation / "runtime")
-        raw = regular_bytes(generation / "runtime/launch/managed-server-candidate.json")
+        candidate = "managed-postgresql-candidate.json" if manifest["schemaVersion"] == 3 else "managed-server-candidate.json"
+        raw = regular_bytes(generation / "runtime/launch" / candidate)
+        require(manifest["schemaVersion"] != 3 or row["id"] in self.runtime.postgresql,
+                "PROFILE_REQUIRED", "PGの独立割当/接続承認がありません")
         require(item["artifactId"] == row["artifact"] == manifest["artifactId"]
                 and item["runtimeManifestHash"] == wire.sha256(regular_bytes(generation / "runtime/runtime.json"))
                 and item["expectedEvidence"]["profileSha256"] == wire.sha256(raw),
                 "PROFILE_MISMATCH", "固定bundleと独立承認が一致しません")
         _read_managed_profile(raw)
+        require(manifest["schemaVersion"] == 3 or "nativeClosure" not in item,
+                "PROFILE_MISMATCH", "旧layoutへPG native承認を流用できません")
+        if manifest["schemaVersion"] == 3:
+            require(item["expectedEvidence"]["platform"]["os"] == "Windows",
+                    "PROFILE_REQUIRED", "macOSのPG native実承認は未対応です")
+            from .postgresql_native import verify_approval
+            require(type(item.get("nativeClosure")) is dict,
+                    "PROFILE_REQUIRED", "artifactへ束縛した独立native閉包の承認が必要です")
+            verify_approval(generation / "runtime", item["expectedEvidence"], item["nativeClosure"])
         return item, raw
 
     def owns_socket(self, path, info):
@@ -192,6 +210,12 @@ class ManagedRuntime:
             "startNonce": run["nonce"], "artifactId": row["artifact"], "runtimeManifestHash": run["manifestHash"],
             "worldRoot": str(world), "shopDirectory": str(shop), "controller": controller,
             "endpoint": {"transport": self.transport.native.transport, "address": address}}
+        pg = self.runtime.postgresql.get(row["id"])
+        if pg is not None:
+            settings, _ = pg.settings(row, generation)
+            settings_raw = canonical(settings)
+            descriptor.update(version=2, storageContractVersion=2, database=settings["binding"],
+                              postgresSettingsSha256=digest(settings_raw))
         raw = canonical(descriptor)
         wire.decode_descriptor(raw)
         context = {key: descriptor[key] for key in ("managementRoot", "instanceId", "leaseId", "epoch", "generationId", "runtimeRunId", "controller")}
@@ -201,10 +225,15 @@ class ManagedRuntime:
         else:
             verify()
             session["endpoint"] = self.transport.create(context, raw, verify=verify)
+        if pg is not None:
+            from .runtime_control import write_json
+            write_json(leaf / "postgresql.json", settings)
         launch = {"bundle": str(generation / "runtime"), "run": str(generation), "auxiliary": str(leaf / "auxiliary"),
                   "privateTmp": str(leaf / "private-tmp"), "controlDescriptor": wire.descriptor_path(descriptor),
                   "controlDescriptorSha256": wire.sha256(raw), "runtimeManifest": str(generation / "runtime/runtime.json"),
                   "proofPath": run["proofPath"], "instanceId": row["id"], "generationId": row["generation"], "startNonce": run["nonce"]}
+        if pg is not None:
+            launch["postgresSettings"] = str(leaf / "postgresql.json")
         session.update(descriptor=descriptor, raw=raw, approval=approval, profile_raw=profile_raw, launch=launch,
                        observed=_expand_managed_launch(_read_managed_profile(profile_raw), launch))
         if verify is not None:
@@ -570,12 +599,13 @@ class ManagedRuntime:
             require(message["phase"] == "STOP_BLOCK", "INVALID_INPUT", "停止要求が必要です")
             session["stop_request"] = request
             session["stop"].set()
-            deadline = time.monotonic() + 30
+            # PGはMの前置境界240秒と保存finish240秒に、終了確認の余裕を含める。
+            deadline = time.monotonic() + (600 if instance in self.runtime.postgresql else 30)
             if "game_exit_input" in session:
                 deadline = min(deadline, session["game_exit_input"]["deadline"])
             session["stop_deadline"] = deadline
             with self.runtime._lock_wait(deadline):
-                self.reserve_stop(instance, session)
+                self.reserve_stop(instance, session, deadline=deadline)
                 with self.runtime._transaction(instance) as connection:
                     require(operations.reserve(connection, instance, request) is None,
                             "CONTROL_PENDING", "停止要求の再作用を許可しません")
@@ -610,13 +640,14 @@ class ManagedRuntime:
                                                "statusJson", "statusJsonSha256"), "Running")
                 state = wire._status(requested["status"], "ManagedSaveRequested")
                 require(all(wire._same_json(state[key], bound[key]) for key in ("worldUuid", "runUuid", "generation", "paths"))
-                        and state["stateRevision"] > bound["stateRevision"],
+                        and (state["postgresql"] == bound.get("postgresql") if "postgresql" in state
+                             else state["stateRevision"] > bound["stateRevision"]),
                         "STALE_RUN", "元Runningから進んだRequestedではありません")
                 with self.runtime._transaction(instance) as connection:
                     row, gate, writers = self.snapshot(connection, instance, session)
                     require(operations.reserve(connection, instance, request) is None,
                             "CONTROL_PENDING", "Requestedの再作用を許可しません")
-                    completion = {"request": requested, "snapshotId": uuid.uuid4().hex, "registryRevision": gate["revision"],
+                    completion = {"request": requested, "snapshotId": str(uuid.uuid4()) if "postgresql" in state else uuid.uuid4().hex, "registryRevision": gate["revision"],
                                   "acceptance": "BLOCKED", "drain": "COMPLETE", "pendingCount": 0, "writers": writers}
                     reply = self.reply(request, "COMPLETION", {"requestSha256": message["payload"]["requestSha256"], "completion": completion})
                     operations.complete(connection, instance, request, reply)
@@ -685,7 +716,8 @@ class ManagedRuntime:
                                         "statusJson", "statusJsonSha256"), "Running")
         completion = response["payload"]["completion"]
         require(all(wire._same_json(state[k], bound[k]) for k in ("worldUuid","runUuid","generation","paths"))
-                and state["stateRevision"] > bound["stateRevision"]
+                and (state["postgresql"] == bound.get("postgresql") if "postgresql" in state
+                     else state["stateRevision"] > bound["stateRevision"])
                 and completion["registryRevision"] == gate["revision"] and completion["writers"] == writers,
                 "STALE_OPERATION", "保存元Runningまたは最新閉門/全writer台帳が変更されました")
         stop = wire.correlate_binding_v3(session["stop_request"], session["context"])
@@ -1070,19 +1102,24 @@ class ManagedRuntime:
         wire.correlate_response_v3(request, reply)
         return reply
 
-    def reserve_stop(self, instance, session):
-        with self.runtime._lock_wait(time.monotonic() + 30), self.runtime._transaction(instance) as connection:
+    def reserve_stop(self, instance, session, *, deadline=None):
+        deadline = deadline if deadline is not None else session.get("stop_deadline", time.monotonic() + 30)
+        with self.runtime._lock_wait(deadline), self.runtime._transaction(instance) as connection:
             row = self.registry._instance(connection, instance)
             gate = _admission(connection, row)
             require(row["run_id"] == session["run"] and gate["descriptor_hash"] == wire.sha256(session["raw"]),
                     "STALE_RUN", "別runへ停止要求を適用しません")
             if row["state"] == "STOPPING":
                 require(row["pending"] and gate["gate"] == "BLOCKED", "CONTROL_BLOCKED", "停止予約が一致しません")
-                return
-            require(row["state"] == "RUNNING" and not row["pending"] and gate["gate"] == "OPEN",
-                    "CONTROL_BLOCKED", "稼働中の元runだけを停止します")
-            _change(connection, row, gate["revision"], "BLOCKED")
-            connection.execute("UPDATE instances SET state='STOPPING',pending=1 WHERE id=?", (instance,))
+            else:
+                require(row["state"] == "RUNNING" and not row["pending"] and gate["gate"] == "OPEN",
+                        "CONTROL_BLOCKED", "稼働中の元runだけを停止します")
+                _change(connection, row, gate["revision"], "BLOCKED")
+                connection.execute("UPDATE instances SET state='STOPPING',pending=1 WHERE id=?", (instance,))
+        pg = self.runtime.postgresql.get(instance)
+        if pg is not None:
+            generation = self.runtime._paths(instance) / "generations" / row["generation"]
+            pg.revoke(dict(row), generation, deadline)
 
     def drain(self, instance, session, deadline):
         require(session["drain_lock"].acquire(timeout=max(0, deadline - time.monotonic())),

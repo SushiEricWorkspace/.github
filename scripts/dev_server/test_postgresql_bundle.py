@@ -78,10 +78,38 @@ class PostgresqlBundleTests(unittest.TestCase):
             profile["classpath"] = [*profile["classpath"], core]
             argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
             argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+        from .postgresql_native import COORDINATE, RESOURCE
+        from zipfile import ZipFile
+        self.native_bytes = b"fixed synthetic JNA native"
+        jna = self.fixture.root / "mutable-cache/jna-5.17.0.jar"
+        with ZipFile(jna, "w") as archive:
+            archive.writestr(RESOURCE, self.native_bytes)
+        self.fixture.recipe["artifacts"].append(dict(coordinate=COORDINATE, path=str(jna)))
+        self.fixture.recipe["dependencyInputs"].append(dict(path=str(jna), sha256=digest(jna.read_bytes())))
+        mock = patch("dev_server.postgresql_native.SHA256", digest(self.native_bytes))
+        mock.start()
+        self.addCleanup(mock.stop)
+        mock = patch("dev_server.postgresql_native.observe_closure",
+                     side_effect=AssertionError("freezeで独立native観測を実行できません"))
+        mock.start()
+        self.addCleanup(mock.stop)
+        profile = self.fixture.recipe["profiles"]["gameTest"]
+        profile["jvmArgs"].append("-Dsushieric.postgresql.settings=" +
+                                  str(Path(profile["runDirectory"]) / "postgresql.json"))
         # source照合とonline原本照合は既存test_release_inputsで実検証する。
         mock = patch("dev_server.runtime_bundle.verify_sources")
         mock.start()
         self.addCleanup(mock.stop)
+
+        self.automatic_launch_inputs = True
+        for name in ("freeze", "freeze_managed"):
+            original = getattr(self.fixture, name)
+            def wrapped(*args, original=original, **kwargs):
+                if self.automatic_launch_inputs:
+                    from .test_generated_resources import launch_declarations
+                    launch_declarations(self.fixture.recipe)
+                return original(*args, **kwargs)
+            setattr(self.fixture, name, wrapped)
 
     def rehash(self, bundle):
         manifest = json.loads((bundle / "runtime.json").read_bytes())
@@ -118,10 +146,16 @@ class PostgresqlBundleTests(unittest.TestCase):
 
     def test_pg_candidate_freeze_verify_and_exact_readback(self):
         from .runtime_bundle import validate_bundle_managed_launch
+        self.fixture.recipe["profiles"]["server"]["jvmArgs"].append("-Duser.variant")
         base, profile, path = self.fixture.managed_candidate()
         profile.update(version=2, storageContractVersion=2)
+        profile["jvmArgs"] = [value + "=" if value.startswith("-D") and "=" not in value else value
+                              for value in profile["jvmArgs"]]
         profile["jvmArgs"].remove("-Dorg.sqlite.tmpdir=${privateTmp}")
         profile["jvmArgs"].append("-Dsushieric.postgresql.settings=${postgresSettings}")
+        if profile["platform"] == "Windows":
+            from .postgresql_native import JVM_ARGS
+            profile["jvmArgs"].extend(JVM_ARGS)
         path.write_bytes(canonical(profile))
         bundle = self.fixture.freeze_managed(path)
         self.assertEqual(path.read_bytes(), (bundle / "launch/managed-postgresql-candidate.json").read_bytes())
@@ -154,6 +188,151 @@ class PostgresqlBundleTests(unittest.TestCase):
         self.rehash(bundle)
         with self.assertRaises(ContractError): verify_bundle(bundle)
 
+
+    @unittest.skipUnless(os.name == "nt", "Windowsの固定native配置")
+    def test_rehashed_native_bytes_and_provenance_cannot_be_substituted(self):
+        from .postgresql_native import NATIVE, DESCRIPTOR, RESOURCE
+        bundle = self.fixture.freeze()
+        native = bundle / NATIVE
+        self.assertEqual(self.native_bytes, native.read_bytes())
+        source = bundle / DESCRIPTOR
+        original = source.read_bytes()
+        for mutation in ("bytes", "source", "resource", "sha256"):
+            native.write_bytes(self.native_bytes)
+            source.write_bytes(original)
+            if mutation == "bytes":
+                native.write_bytes(b"other native")
+            else:
+                value = json.loads(original)
+                value[mutation] = "unapproved"
+                source.write_bytes(canonical(value))
+            self.rehash(bundle)
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ContractError, "native"):
+                verify_bundle(bundle)
+
+    @unittest.skipUnless(os.name == "nt", "Windowsの固定native配置")
+    def test_missing_wrong_version_or_native_hash_is_rejected_at_freeze(self):
+        from .postgresql_native import COORDINATE, RESOURCE
+        entry = next(item for item in self.fixture.recipe["artifacts"] if item["coordinate"] == COORDINATE)
+        entry["coordinate"] = "net.java.dev.jna:jna:5.16.0"
+        with self.assertRaisesRegex(ContractError, "固定JNA"):
+            self.fixture.freeze()
+        entry["coordinate"] = COORDINATE
+        from zipfile import ZipFile
+        with ZipFile(entry["path"], "w") as jar:
+            jar.writestr(RESOURCE, b"unapproved")
+        for item in self.fixture.recipe["dependencyInputs"]:
+            if item["path"] == entry["path"]:
+                item["sha256"] = digest(Path(entry["path"]).read_bytes())
+        with self.assertRaisesRegex(ContractError, "native.*hash"):
+            self.fixture.freeze()
+
+
+
+    @unittest.skipUnless(os.name == "nt", "Windows固定JNA profile")
+    def test_fixed_native_profile_cannot_fall_back_to_other_path_or_extraction(self):
+        from .postgresql_native import JVM_ARGS
+        _, profile, path = self.fixture.managed_candidate()
+        profile.update(version=2, storageContractVersion=2)
+        profile["jvmArgs"].remove("-Dorg.sqlite.tmpdir=${privateTmp}")
+        profile["jvmArgs"].extend(["-Dsushieric.postgresql.settings=${postgresSettings}", *JVM_ARGS])
+        path.write_bytes(canonical(profile))
+        bundle = self.fixture.freeze_managed(path)
+        target = bundle / "launch/managed-postgresql-candidate.json"
+        for forbidden in JVM_ARGS:
+            value = deepcopy(profile)
+            value["jvmArgs"].remove(forbidden)
+            target.write_bytes(canonical(value))
+            self.rehash(bundle)
+            with self.subTest(missing=forbidden), self.assertRaisesRegex(ContractError, "固定JNA"):
+                verify_bundle(bundle)
+        value = deepcopy(profile)
+        value["jvmArgs"][value["jvmArgs"].index(JVM_ARGS[0])] = "-Djna.boot.library.path=external/native"
+        target.write_bytes(canonical(value))
+        self.rehash(bundle)
+        with self.assertRaisesRegex(ContractError, "固定JNA"):
+            verify_bundle(bundle)
+
+
+
+    @unittest.skipUnless(os.name == "nt", "WindowsのPG native承認")
+    def test_complete_bundle_does_not_admit_m_without_independent_native_closure(self):
+        from types import SimpleNamespace
+        from .mod_control_runtime import ManagedRuntime
+        from .postgresql_native import JVM_ARGS
+        from .registry import RegistryError
+        from .test_postgresql_context import vectors
+        _, profile, path = self.fixture.managed_candidate()
+        profile.update(version=2, storageContractVersion=2)
+        profile["jvmArgs"].remove("-Dorg.sqlite.tmpdir=${privateTmp}")
+        profile["jvmArgs"].extend(["-Dsushieric.postgresql.settings=${postgresSettings}", *JVM_ARGS])
+        path.write_bytes(canonical(profile))
+        bundle = self.fixture.freeze_managed(path)
+        generation = self.fixture.root / "prepared-native-gate"
+        shutil.copytree(bundle, generation / "runtime")
+        manifest = verify_bundle(bundle)
+        evidence = deepcopy(vectors()["contexts"]["Windows"]["expectedEvidence"])
+        evidence["profileSha256"] = digest(path.read_bytes())
+        manager = object.__new__(ManagedRuntime)
+        manager.runtime = SimpleNamespace(postgresql={"persistent-01": object()})
+        manager.approvals = {"persistent-01": dict(instanceId="persistent-01", artifactId=manifest["artifactId"],
+            runtimeManifestHash=digest((bundle / "runtime.json").read_bytes()), expectedEvidence=evidence)}
+        with self.assertRaisesRegex(RegistryError, "独立native閉包"):
+            manager.approved(dict(id="persistent-01", artifact=manifest["artifactId"]), generation)
+
+    def test_game_test_pg_slot_does_not_freeze_database_or_secret(self):
+        run = Path(self.fixture.recipe["profiles"]["gameTest"]["runDirectory"])
+        run.mkdir(parents=True)
+        raw = b"synthetic secret must never enter bundle"
+        (run / "postgresql.json").write_bytes(raw)
+        bundle = self.fixture.freeze()
+        profile = json.loads((bundle / "launch/profiles.json").read_bytes())["profiles"]["gameTest"]
+        self.assertIn("-Dsushieric.postgresql.settings=${run}/postgresql.json", profile["jvmArgs"])
+        self.assertFalse((bundle / "postgresql.json").exists())
+        self.assertFalse(any(raw in (bundle / entry["path"]).read_bytes()
+                             for entry in verify_bundle(bundle)["files"]))
+        # settingsの存在だけを限定PG準備や実行承認と扱わない。
+        with self.assertRaisesRegex(ContractError, "start gate"):
+            launch_command(bundle, "gameTest", run)
+        from .postgresql_native import CLOSURE
+        self.assertFalse((bundle / CLOSURE).exists())
+
+    def test_game_test_pg_slot_rejects_unknown_path_and_server_or_legacy_use(self):
+        from .runtime_bundle import Freezer
+        original = deepcopy(self.fixture.recipe["profiles"]["gameTest"])
+        prefix = "-Dsushieric.postgresql.settings="
+        for mode in ("outside", "sibling", "token", "relative", "traversal", "duplicate", "server", "legacy"):
+            profile = deepcopy(original)
+            if mode == "outside": value = str(self.fixture.root / "outside/postgresql.json")
+            elif mode == "sibling": value = str(Path(profile["runDirectory"]).with_name("old-run-other") / "postgresql.json")
+            elif mode == "token": value = "${run}/postgresql.json"
+            elif mode == "relative":
+                profile["runDirectory"] = "relative"
+                value = "relative/postgresql.json"
+            elif mode == "traversal":
+                profile["runDirectory"] += "/../escape"
+                value = profile["runDirectory"] + "/postgresql.json"
+            else: value = str(Path(profile["runDirectory"]) / "postgresql.json")
+            profile["jvmArgs"] = [prefix + value if a.startswith(prefix) else a for a in profile["jvmArgs"]]
+            if mode == "duplicate": profile["jvmArgs"].append(prefix + value)
+            staging = self.fixture.root / ("slot-" + mode)
+            staging.mkdir()
+            with self.subTest(mode=mode), self.assertRaises(ContractError):
+                Freezer(staging).profile("server" if mode == "server" else "gameTest", profile,
+                                         postgresql=mode != "legacy")
+
+    def test_missing_declared_mod_output_is_not_materialized_by_freeze(self):
+        missing = self.fixture.sources / "SushiEricServerMod/build/classes/java/postgresFixture"
+        self.assertFalse(missing.exists())
+        profile = self.fixture.recipe["profiles"]["gameTest"]
+        profile["classpath"].append(str(missing))
+        argfile = self.fixture.root / "missing-output-gametest.args"
+        argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+        profile["jvmArgs"] = ["@" + str(argfile) if value.startswith("@") else value for value in profile["jvmArgs"]]
+        with self.assertRaises(FileNotFoundError):
+            self.fixture.freeze()
+        self.assertFalse(missing.exists())
+
     def test_case_aliases_cannot_include_old_helpers_or_managed_candidate(self):
         bundle = self.fixture.freeze()
         names = ("adapter/OFFLINE-CONTROLLER.JSON", "adapter/OFFLINE-CONTROLLER/old.jar",
@@ -170,6 +349,157 @@ class PostgresqlBundleTests(unittest.TestCase):
                 target.parent.rmdir()
         self.rehash(bundle)
         verify_bundle(bundle)
+
+
+    def _generated_recipe(self):
+        from zipfile import ZipFile
+        recipe = self.fixture.recipe
+        jar = self.fixture.root / "mutable-cache/generated-runtime.jar"
+        with ZipFile(jar, "w") as archive:
+            archive.writestr("mappings/mappings.tiny", b"tiny\t2\t0\tofficial\tintermediary\tnamed\n")
+
+        def source(coordinate, path):
+            return dict(coordinate=coordinate, path=str(path), sha256=digest(Path(path).read_bytes()))
+
+        generator = source("net.fabricmc:fabric-loom:1.17.21", recipe["loomJar"])
+        recipe["plugins"].append(dict(coordinate=generator["coordinate"], path=generator["path"]))
+        origin = next(item for item in recipe["artifacts"] if item["coordinate"].startswith("net.fabricmc:yarn:"))
+        origin = source(origin["coordinate"], origin["path"])
+        entry = dict(kind="loom-mappings", path=str(jar), sha256=digest(jar.read_bytes()),
+                     generator=generator, origins=[origin], minecraftVersion=recipe["minecraftVersion"])
+        recipe["generatedResources"] = [entry]
+        recipe["dependencyInputs"].extend(dict(path=item["path"], sha256=item["sha256"])
+                                          for item in (entry, generator))
+        for role, profile in recipe["profiles"].items():
+            profile["classpath"].append(str(jar))
+            argfile = self.fixture.root / (role + "-generated.args")
+            argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+            profile["jvmArgs"] = ["@" + str(argfile) if arg.startswith("@") else arg for arg in profile["jvmArgs"]]
+        config = self.fixture.root / "mutable-cache/launch.cfg"
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            "fabric.classPathGroups=" + str(self.fixture.classes),
+            "fabric.classPathGroups=" + str(self.fixture.classes) + os.pathsep + str(jar)), encoding="utf-8")
+        remap = self.fixture.root / "mutable-cache/remap.txt"
+        remap.write_text(remap.read_text(encoding="utf-8") + os.pathsep + str(jar), encoding="utf-8")
+        return entry
+
+    def test_generated_resource_freeze_verify_binds_all_launch_inputs(self):
+        from .generated_resources import DESCRIPTOR
+        entry = self._generated_recipe()
+        bundle = self.fixture.freeze()
+        record = json.loads((bundle / DESCRIPTOR).read_bytes())
+        resource = record["resources"][0]
+        self.assertEqual("loom-mappings", resource["kind"])
+        self.assertEqual(entry["sha256"], resource["sha256"])
+        self.assertNotIn(str(self.fixture.root), (bundle / DESCRIPTOR).read_text(encoding="utf-8"))
+        self.assertEqual((bundle / resource["file"]).read_bytes(), Path(entry["path"]).read_bytes())
+        for role in ("server", "gameTest"):
+            self.assertIn(resource["file"], (bundle / ("launch/" + role + "-launch.cfg")).read_text(encoding="utf-8"))
+            self.assertIn(resource["file"], (bundle / ("launch/" + role + "-remap-classpath.txt")).read_text(encoding="utf-8"))
+        with patch("dev_server.release_inputs.release_original", side_effect=AssertionError("offline")):
+            verify_bundle(bundle)
+
+    def test_generated_recipe_rejects_unknown_or_unbound_resources(self):
+        self._generated_recipe()
+        original = deepcopy(self.fixture.recipe)
+
+        def missing_lock(recipe, name):
+            entry = recipe["generatedResources"][0]
+            path = entry["path"] if name == "resource" else (
+                entry["generator"]["path"] if name == "generator" else entry["origins"][0]["path"])
+            recipe["dependencyInputs"] = [item for item in recipe["dependencyInputs"] if item["path"] != path]
+
+        mutations = {
+            "unknown kind": lambda r: r["generatedResources"][0].update(kind="other"),
+            "extra property": lambda r: r["generatedResources"][0].update(approved=True),
+            "wrong version": lambda r: r["generatedResources"][0].update(minecraftVersion="other"),
+            "resource hash": lambda r: r["generatedResources"][0].update(sha256="0" * 64),
+            "outside classpath": lambda r: [p["classpath"].remove(r["generatedResources"][0]["path"]) for p in r["profiles"].values()],
+            "duplicate resource": lambda r: r["generatedResources"].append(deepcopy(r["generatedResources"][0])),
+            "not array": lambda r: r.update(generatedResources={}),
+            "not plugin": lambda r: r.update(plugins=[]),
+            "not Loom": lambda r: r["generatedResources"][0]["generator"].update(coordinate="x:y:1"),
+            "generator hash": lambda r: r["generatedResources"][0]["generator"].update(sha256="0" * 64),
+            "origin coordinate": lambda r: r["generatedResources"][0]["origins"][0].update(coordinate="x:y:1"),
+            "origin path": lambda r: r["generatedResources"][0]["origins"][0].update(path=r["loomJar"]),
+            "origin hash": lambda r: r["generatedResources"][0]["origins"][0].update(sha256="0" * 64),
+            "empty origins": lambda r: r["generatedResources"][0].update(origins=[]),
+            "duplicate origin": lambda r: r["generatedResources"][0]["origins"].append(deepcopy(r["generatedResources"][0]["origins"][0])),
+        }
+        for name in ("resource", "generator", "origin"):
+            mutations["missing " + name + " lock"] = lambda r, name=name: missing_lock(r, name)
+        for name, mutation in mutations.items():
+            self.fixture.recipe = deepcopy(original)
+            mutation(self.fixture.recipe)
+            for profile in self.fixture.recipe["profiles"].values():
+                argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
+                argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n",
+                                   encoding="utf-8")
+            with self.subTest(condition=name), self.assertRaisesRegex(ContractError, "generated resource"):
+                self.fixture.freeze()
+
+    def test_rehashed_generated_resource_provenance_is_rechecked(self):
+        from .generated_resources import DESCRIPTOR
+        self._generated_recipe()
+        bundle = self.fixture.freeze()
+        record = json.loads((bundle / DESCRIPTOR).read_bytes())
+        mutations = {
+            "kind": lambda e: e.update(kind="unknown"),
+            "hash": lambda e: e.update(sha256="0" * 64),
+            "version": lambda e: e.update(minecraftVersion="unknown"),
+            "generator coordinate": lambda e: e["generator"].update(coordinate="x:y:1"),
+            "generator hash": lambda e: e["generator"].update(sha256="0" * 64),
+            "generator file": lambda e: e["generator"].update(file=e["file"]),
+            "origin coordinate": lambda e: e["origins"][0].update(coordinate="x:y:1"),
+            "origin hash": lambda e: e["origins"][0].update(sha256="0" * 64),
+            "origin file": lambda e: e["origins"][0].update(file=e["file"]),
+            "origins missing": lambda e: e.update(origins=[]),
+            "extra field": lambda e: e.update(path="outside.jar"),
+        }
+        for name, mutation in mutations.items():
+            changed = deepcopy(record)
+            mutation(changed["resources"][0])
+            (bundle / DESCRIPTOR).write_bytes(canonical(changed))
+            self.rehash(bundle)
+            with self.subTest(condition=name), self.assertRaises(ContractError):
+                verify_bundle(bundle)
+        for resources in ([], record["resources"] * 2):
+            changed = deepcopy(record)
+            changed["resources"] = resources
+            (bundle / DESCRIPTOR).write_bytes(canonical(changed))
+            self.rehash(bundle)
+            with self.subTest(resources=len(resources)), self.assertRaises(ContractError):
+                verify_bundle(bundle)
+
+    def test_compile_locked_mapping_resource_is_not_an_audited_dependency(self):
+        from zipfile import ZipFile
+        jar = self.fixture.root / "mutable-cache/mappings.jar"
+        with ZipFile(jar, "w") as archive:
+            archive.writestr("mappings/mappings.tiny", b"tiny\t2\t0\tofficial\tintermediary\tnamed\n")
+        self.fixture.recipe["dependencyInputs"].append(dict(path=str(jar), sha256=digest(jar.read_bytes())))
+        for role, profile in self.fixture.recipe["profiles"].items():
+            profile["classpath"].append(str(jar))
+            argfile = self.fixture.root / (role + "-mapping.args")
+            argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+            profile["jvmArgs"] = ["@" + str(argfile) if arg.startswith("@") else arg for arg in profile["jvmArgs"]]
+        with self.assertRaisesRegex(ContractError, "未監査"):
+            self.fixture.freeze()
+
+    def test_server_dli_cannot_authorize_recorded_gametest_output(self):
+        directory = self.fixture.sources / "SushiEricServerMod/build/classes/java/gametest"
+        directory.mkdir(parents=True)
+        (directory / "GameTestOnly.class").write_bytes(b"fixed Mod gametest output")
+        profile = self.fixture.recipe["profiles"]["gameTest"]
+        profile["classpath"].append(str(directory))
+        argfile = self.fixture.root / "gametest-output.args"
+        argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
+        profile["jvmArgs"] = ["@" + str(argfile) if arg.startswith("@") else arg for arg in profile["jvmArgs"]]
+        config = self.fixture.root / "mutable-cache/launch.cfg"
+        config.write_text(config.read_text(encoding="utf-8").replace(
+            "fabric.classPathGroups=" + str(self.fixture.classes),
+            "fabric.classPathGroups=" + str(self.fixture.classes) + os.pathsep + str(directory)), encoding="utf-8")
+        with self.assertRaisesRegex(ContractError, "起動classpathに未監査|DLIにprofile classpath外"):
+            self.fixture.freeze()
 
     def test_unlisted_jar_is_rejected_from_profile_dli_and_remap_on_freeze(self):
         jar = self.fixture.root / "sushieric-datamodel-mod-dev-old.jar"
@@ -195,7 +525,7 @@ class PostgresqlBundleTests(unittest.TestCase):
                     argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
                     argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
             elif source == "dli":
-                config.write_text(config_raw.decode("utf-8") + "\ncommonProperties\n\tfabric.classPathGroups=" + str(jar) + "\n", encoding="utf-8")
+                config.write_text(config_raw.decode("utf-8").replace("fabric.classPathGroups=" + str(self.fixture.classes), "fabric.classPathGroups=" + str(jar)), encoding="utf-8")
             else:
                 remap.write_bytes(remap_raw + os.pathsep.encode() + str(jar).encode())
             with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
@@ -222,7 +552,7 @@ class PostgresqlBundleTests(unittest.TestCase):
             else:
                 remap.write_bytes(original[remap] + os.pathsep.encode() + b"${bundle}/files/extra/old.jar")
             self.rehash(bundle)
-            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査|収録DLIと宣言group|収録remap fileのhash"):
                 verify_bundle(bundle)
 
     def test_swapped_core_module_and_publication_are_rejected_before_capture(self):
@@ -287,7 +617,7 @@ class PostgresqlBundleTests(unittest.TestCase):
                     argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
                     argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
             elif source == "dli":
-                config.write_text(saved[config].decode("utf-8") + "\ncommonProperties\n\tfabric.classPathGroups=" + str(directory) + "\n", encoding="utf-8")
+                config.write_text(saved[config].decode("utf-8").replace("fabric.classPathGroups=" + str(self.fixture.classes), "fabric.classPathGroups=" + str(directory)), encoding="utf-8")
             else:
                 remap.write_bytes(saved[remap] + os.pathsep.encode() + str(directory).encode())
             with self.subTest(source=source), self.assertRaisesRegex(ContractError, "固定Mod外の未記録directory"):
@@ -318,7 +648,7 @@ class PostgresqlBundleTests(unittest.TestCase):
             else:
                 remap.write_bytes(original[remap] + (os.pathsep + "${bundle}/" + directory).encode())
             self.rehash(bundle)
-            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査"):
+            with self.subTest(source=source), self.assertRaisesRegex(ContractError, "未監査|収録DLIと宣言group|収録remap fileのhash"):
                 verify_bundle(bundle)
 
     def test_fixed_mod_source_set_outputs_remain_available(self):
@@ -416,6 +746,8 @@ class PostgresqlBundleTests(unittest.TestCase):
         github.mkdir(parents=True)
         store = self.fixture.store
         store.mkdir()
+        from .test_generated_resources import launch_declarations
+        launch_declarations(self.fixture.recipe)
         self.fixture.recipe_path.write_bytes(canonical(self.fixture.recipe))
         build_id = "b" * 32
         state = dict(preparedVersion=1, state="PREPARED", buildId=build_id, taskId=task.name, owner="owner",

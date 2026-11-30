@@ -261,7 +261,15 @@ def _match_managed_candidate(root: Path, profile: dict):
     if profile["version"] == 2:
         additions.discard("-Dorg.sqlite.tmpdir=${privateTmp}")
         additions.add("-Dsushieric.postgresql.settings=${postgresSettings}")
+        if profile["platform"] == "Windows":
+            from .postgresql_native import JVM_ARGS
+            additions.update(JVM_ARGS)
+            _require(all(argument in profile["jvmArgs"] for argument in JVM_ARGS),
+                     "managed candidate: 固定JNA nativeの設定が必要です")
     original = [value.replace("${run}/.launch", "${auxiliary}") for value in source["jvmArgs"]]
+    if profile["version"] == 2:
+        original = [value + "=" if value.startswith("-D") and "=" not in value else value
+                    for value in original]
     index = 0
     for argument in profile["jvmArgs"]:
         if index < len(original) and argument == original[index]:
@@ -337,6 +345,9 @@ def _artifact(recipe: dict, group: str, module: str, version: str) -> Path:
         remapped = resolved_group == "remapped." + group and re.fullmatch(re.escape(module) + r"-[0-9a-f]+", resolved_module)
         if (original or remapped) and resolved_version == version:
             candidates.append(Path(item["path"]))
+    if len(candidates) > 1:
+        runtime_paths = {Path(path) for path in recipe["profiles"]["server"]["classpath"]}
+        candidates = [path for path in candidates if path in runtime_paths]
     _require(len(candidates) == 1, f"tool: {module}の解決済み実体が一意ではありません")
     return candidates[0]
 
@@ -440,8 +451,10 @@ class Freezer:
         self.write(name, ("\n".join(lines) + "\n").encode())
         return f"${{run}}/.launch/{profile}-launch.cfg"
 
-    def profile(self, name: str, recipe: dict) -> dict:
+    def profile(self, name: str, recipe: dict, *, postgresql=False) -> dict:
         _require(recipe["environment"] == {}, "launch: 明示環境変数のadapterが未定義です")
+        pg_settings = [value for value in recipe["jvmArgs"] if value.startswith("-Dsushieric.postgresql.settings=")]
+        _require(len(pg_settings) <= 1, "launch: PG設定slotが重複しています")
         classpath = [self.copy(Path(path)) for path in recipe["classpath"]]
         jvm = []
         config_count = 0
@@ -461,6 +474,17 @@ class Freezer:
                 config_count += 1
             elif argument.startswith("-Dfabric-api.gametest.report-file="):
                 argument = "-Dfabric-api.gametest.report-file=${run}/report.xml"
+            elif argument.startswith("-Dsushieric.postgresql.settings="):
+                _require(postgresql and name == "gameTest", "launch: PG設定slotはPG GameTest専用です")
+                run = Path(recipe["runDirectory"])
+                expected = run / "postgresql.json"
+                supplied = Path(argument.split("=", 1)[1])
+                _require(run.is_absolute() and supplied.is_absolute() and supplied == expected
+                         and str(run) == os.path.normpath(str(run))
+                         and str(supplied) == os.path.normpath(str(supplied)),
+                         "launch: GameTest PG設定は宣言runDirectory直下だけです")
+                _directory(run)
+                argument = "-Dsushieric.postgresql.settings=${run}/postgresql.json"
             _assert_portable(argument)
             jvm.append(argument)
         _require(config_count == 1, "launch: Loomの設定ファイルが一意ではありません")
@@ -537,7 +561,8 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
                              entry["coordinate"] == coordinate and entry["extension"] == "jar")
             _require(len(jars) == 1 and digest(freezer.read(Path(jars[0]["path"]))) == published["sha256"],
                      "dependency: 実解決JARと発行hashが一致しません")
-    profiles = {name: freezer.profile(name, recipe["profiles"][name]) for name in ("server", "gameTest")}
+    profiles = {name: freezer.profile(name, recipe["profiles"][name], postgresql=postgresql)
+                for name in ("server", "gameTest")}
     freezer.write("launch/profiles.json", canonical({"version": 1, "platform": platform.system(),
                                                    "machine": platform.machine(), "profiles": profiles}))
     if managed_profile_path is not None:
@@ -565,6 +590,10 @@ def freeze(recipe_path: Path, source_lock_path: Path, store: Path, *, managed_pr
     if postgresql:
         from .postgresql_bundle import freeze_mod_outputs
         freeze_mod_outputs(freezer, lock)
+        from .generated_resources import freeze_generated_resources
+        freeze_generated_resources(freezer, recipe, lock)
+        from .postgresql_native import freeze_native
+        freeze_native(freezer, dependencies, platform.system(), platform.machine())
     publications = []
     for item in lock.get("publications", []):
         path = Path(item["path"])
@@ -691,14 +720,15 @@ def launch_command(root: Path, profile: str, run: Path, *, auxiliary: Path | Non
     通常Mはmanaged_contextと全7項目、GTは既5項目。承認・JVM開始は呼出側の責務。
     """
     manifest = verify_bundle(root)
-    _require(manifest["schemaVersion"] != 3, "launch: PGの割当・承認・start gateは未対応です")
+    _require(manifest["schemaVersion"] != 3 or managed_context is not None,
+             "launch: PGの割当・承認・start gateが必要です")
     if managed_context is not None:
         _require(profile == "server" and jvm_properties is not None
                  and jvm_properties.keys() == {"instanceId", "generationId", "startNonce", "proofPath", "runtimeManifest",
                                                "controlDescriptor", "controlDescriptorSha256"}
                  and all(managed_context[key] == value for key, value in jvm_properties.items()),
                  "launch: 通常managed serverは全7項目が必要です")
-        candidate = _read_managed_profile(regular_bytes(root / _MANAGED_CANDIDATE))
+        candidate = _read_managed_profile(regular_bytes(root / (_POSTGRESQL_CANDIDATE if manifest["schemaVersion"] == 3 else _MANAGED_CANDIDATE)))
         observed = _expand_managed_launch(candidate, managed_context)
         validate_managed_launch(candidate, managed_context, observed)
         validate_bundle_managed_launch(root, managed_context, observed)

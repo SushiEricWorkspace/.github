@@ -125,8 +125,9 @@ def freeze_host_adapter(freezer, lock, data_model_coordinate, data_model_jar):
                   "dataModelJar": "adapter/host/" + own[0], "files": files}
     freezer.write(DESCRIPTOR, canonical(descriptor))
     if data_model_coordinate == MODEL_COORDINATE:
-        source = Path(__file__).with_name("PostgresAllocationSession.java")
-        freezer.write("adapter/PostgresAllocationSession.java", freezer.read(source).replace(b"\r\n", b"\n"))
+        for name in ("PostgresAllocationSession.java", "PostgresRuntimeCli.java"):
+            source = Path(__file__).with_name(name)
+            freezer.write("adapter/" + name, freezer.read(source).replace(b"\r\n", b"\n"))
 
 
 def verify_host_adapter(root):

@@ -289,6 +289,23 @@ class ManagedRuntimeTests(unittest.TestCase):
             saved = operations.readback(connection, 'slot-a', self.stop_frames()[1])
         self.assertEqual('COMPLETION', wire.decode_frame_v3(saved)['phase'])
 
+    def test_pg_stop_budget_covers_mod_stages_and_preserves_shorter_deadline(self):
+        for pg, selected, budget in ((True, None, 600), (True, 12, 12), (False, None, 30)):
+            with self.subTest(pg=pg, selected=selected):
+                self.setUp()
+                f = self.running()
+                f.runtime.postgresql = {'slot-a': Mock()} if pg else {}
+                now = 1000.0
+                if selected is not None:
+                    self.session['game_exit_input'] = {'deadline': now + selected}
+                f.channel.receive_frame.side_effect = [self.stop_frames()[0], TimeoutError('Requested未到達')]
+                f.channel.send_frame.side_effect = lambda raw, deadline: len(raw)
+                with patch('dev_server.mod_control_runtime.time.monotonic', return_value=now):
+                    self.managed._serve('slot-a', self.session)
+                self.assertEqual(now + budget, self.session['stop_deadline'])
+                self.assertIsInstance(self.session['error'], TimeoutError)
+                self.assertEqual('RECOVERY_REQUIRED', f.row()['state'])
+
     def test_requested_timeout_after_blocked_keeps_stop_reserved(self):
         f = self.running()
         f.channel.receive_frame.side_effect = [self.stop_frames()[0], TimeoutError('Requested未到達')]
@@ -774,6 +791,18 @@ class ApprovedInputTests(unittest.TestCase):
         with self.assertRaises(RegistryError):
             approved_input(self.path, digest, self.root, self.inventory)
 
+    def test_full_native_allowlist_can_exceed_old_ipc_limit(self):
+        item = self.value["instances"][0]
+        original = item["expectedEvidence"]["nativeSources"][0]
+        item["expectedEvidence"]["nativeSources"] = [
+            dict(original, id=f"{i:064x}", origin="c:/approved/" + str(i) + "/" + "x" * 192)
+            for i in range(256)]
+        raw, digest = self.write(self.value)
+        self.assertGreater(len(raw), 65536)
+        original, result = approved_input(self.path, digest, self.root, self.inventory)
+        self.assertEqual(raw, original)
+        self.assertEqual(256, len(result["slot-a"]["expectedEvidence"]["nativeSources"]))
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows ctypes宣言の分離')
     def test_native_initialization_preserves_supervisor_pipe_signature(self):
         from . import local_ipc
@@ -793,7 +822,7 @@ class ApprovedInputTests(unittest.TestCase):
             raw, digest = self.write(value)
             with self.subTest(value=value.keys()), self.assertRaises(RegistryError):
                 approved_input(self.path, digest, self.root, self.inventory)
-        self.path.write_bytes(b' ' * 65537)
+        self.path.write_bytes(b' ' * (wire.MAX_BODY_V3 + 1))
         with self.assertRaises(RegistryError):
             approved_input(self.path, wire.sha256(self.path.read_bytes()), self.root, self.inventory)
 

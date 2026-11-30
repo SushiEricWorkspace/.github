@@ -81,11 +81,25 @@ class RuntimeControl:
         self.game_processes = {}
         self.game_exits = {}
         self.managed = None
+        self.postgresql = {}
         self._control = None
         self._offline = None
         self._offline_requests = {}
         self._control_lock = threading.Lock()
         self._lock_deadline = threading.local()
+
+    def configure_postgresql(self, instance, backend, game_profile, *, capacity_approval, prepare_timeout_seconds):
+        """Pの独立設定を登録する。管理要求からbackend/profileを受け取らない。"""
+        from .postgresql_runtime import PostgresqlRuntime
+        identifier(instance, "instanceId")
+        with self.registry.transaction(read_only=True) as connection:
+            row = self.registry._instance(connection, instance)
+            require(row["state"] in {"FREE", "READY", "LEASED_STOPPED"} and not row["pending"]
+                    and not row["writers"] and not row["children"], "PROFILE_REQUIRED", "稼働中のPG設定を登録できません")
+        require(instance not in self.postgresql,
+                "PROFILE_REQUIRED", "PG設定を稼働中又は重複登録できません")
+        self.postgresql[instance] = PostgresqlRuntime(self.registry, backend, game_profile, capacity_approval=capacity_approval,
+                                                     prepare_timeout_seconds=prepare_timeout_seconds)
 
     def _offline_open(self, token, *, operation_id, revision, ready, deadline):
         """P内部専用。停止証拠と同instance予約へ束縛してCを一度だけ生成する。"""
@@ -471,7 +485,8 @@ class RuntimeControl:
         require_private(generation, directory=True)
         require_private(generation / "generation.json")
         record = read_json(generation / "generation.json")
-        require(record["version"] == 1 and record["layoutId"] == LAYOUT_ID
+        from .contracts import POSTGRESQL_LAYOUT_ID
+        require((record["version"], record["layoutId"]) in ((1, LAYOUT_ID), (2, POSTGRESQL_LAYOUT_ID))
                 and record["generationId"] == row["generation"] and record["artifactId"] == row["artifact"],
                 "RECOVERY_REQUIRED", "世代の完成記録が一致しません")
         self.registry.generation.check_active(row, record)
@@ -678,6 +693,8 @@ class RuntimeControl:
                 require_data_generation(manifest, row["generation"])
                 require(self.managed is not None, "PROFILE_REQUIRED", "通常起動の独立承認入力がありません")
                 self.managed.approved(row, generation)
+                if row["id"] in self.postgresql:
+                    self.postgresql[row["id"]].stopped(row, generation, deadline)
                 self._space()
             else:
                 require(row["state"] in ({"RUNNING", "STOPPING"} if self.managed is not None else {"RUNNING"}) and row["run_id"] in self.processes,
@@ -967,7 +984,10 @@ class RuntimeControl:
         # probesを閉じる瞬間のraceは、後段の実PID/socket・nonce照合で検出する。
         with prebind(endpoints):
             pass
-        with (diagnostics / "console.log").open("xb") as log:
+        with (diagnostics / "console.log").open("xb") as log, ExitStack() as guards:
+            pg = self.postgresql.get(row["id"])
+            if pg is not None:
+                guards.enter_context(pg.launch_guard(session))
             make_private(diagnostics / "console.log")
             process = self.process_adapter.OwnedProcess()
             self.processes[run_id] = process
@@ -1208,6 +1228,13 @@ class RuntimeControl:
         expected = self._wait_exit(run, process, remaining, expected=expected)
         require(run["exitCode"] == 0, "SAVE_FAILED", "JVMが正常終了していません")
         proof = self._proof(run, generation, stopped=True)
+        if row["id"] in self.postgresql:
+            require(proof["saves"]["results"].get("world-database") is True,
+                    "SAVE_FAILED", "PGの正常保存が完了していません")
+            from . import mod_control_wire as wire
+            message = wire.decode_frame_v3(session["save_request"])
+            requested = wire._inner(message["payload"], "requestJson", "requestSha256")["request"]
+            self.postgresql[row["id"]].finish_stop(row, generation, deadline, requested)
         run["runtimeSaveCompleted"] = True
         run["proofHash"] = digest(Path(run["proofPath"]).read_bytes())
         expected = self._record(run, expected=expected)

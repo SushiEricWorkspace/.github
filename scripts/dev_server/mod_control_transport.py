@@ -1056,7 +1056,7 @@ class _WindowsNative:
             raise ctypes.WinError(self.nt.RtlNtStatusToDosError(code & 0xFFFFFFFF))
         return result.value
 
-    def metadata(self, handle, *, directory=False):
+    def metadata(self, handle, *, directory=False, image=False):
         class Standard(ctypes.Structure):
             _fields_ = [('allocation', ctypes.c_int64), ('size', ctypes.c_int64), ('links', ctypes.c_uint32),
                         ('deleted', ctypes.c_ubyte), ('directory', ctypes.c_ubyte)]
@@ -1068,7 +1068,7 @@ class _WindowsNative:
         self.check(self.kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(identity), ctypes.sizeof(identity)))
         self.check(self.kernel.GetFileInformationByHandleEx(handle, 9, attributes, ctypes.sizeof(attributes)))
         _require(self.kernel.GetFileType(handle) == 1 and bool(standard.directory) == directory and not standard.deleted
-                 and not attributes[0] & 0x400 and (directory or standard.links == 1), "通常file/directoryのhandleではありません")
+                 and not attributes[0] & 0x400 and (directory or standard.links == 1 or (image and standard.links > 0)), "通常file/directoryのhandleではありません")
         return (identity.volume, bytes(identity.file)), standard.size, attributes[0], standard.links
 
     def private(self, handle):

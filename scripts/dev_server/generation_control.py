@@ -96,6 +96,8 @@ class GenerationControl:
         extra = {"prepare": {"seed"}, "restore": {"snapshotId"}, "reset": {"templateId"},
                  "template-init": {"sourceRoot", "templateId", "templateHash", "approvedBy", "taskId", "purpose"},
                  "import": {"sourceDirectory", "sourceHash", "sourceStopped", "approvedBy", "taskId", "purpose"}}[command]
+        if command == "prepare" and "allocationOperationId" in payload:
+            extra = extra | {"allocationOperationId"}
         fields(payload, TOKEN | {"artifactId", "generationId", "acceptEula"} | extra)
         identifier(payload["generationId"], "generationId")
         require(type(payload["artifactId"]) is str and re.fullmatch("[0-9a-f]{64}", payload["artifactId"])
@@ -140,6 +142,10 @@ class GenerationControl:
             return self._create(command, payload, operation_id=operation_id, dry_run=dry_run, fingerprint=fingerprint)
 
     def _create(self, command, payload, *, operation_id, dry_run, fingerprint):
+        if command == "prepare" and "allocationOperationId" in payload:
+            pg = self.registry.runtime.postgresql.get(payload["instanceId"])
+            require(pg is not None, "PROFILE_REQUIRED", "PG用途別割当の独立承認がありません")
+            return pg.prepare(payload, operation_id, dry_run=dry_run)
         row = self._row(payload)
         require(row["state"] in {"LEASED_STOPPED", "READY"} and not row["pending"], "NOT_STOPPED", "停止済み枠が必要です")
         self._stopped(row)
@@ -416,6 +422,8 @@ class GenerationControl:
                 require(operation["status"] != "COMPLETED" and payload["action"] == "rollback",
                         "JOURNAL_MISMATCH", "完成journalがないためresumeできません")
                 request = json.loads(operation["response"])
+            require("allocationOperationId" not in request.get("payload", {}),
+                    "RECOVERY_REQUIRED", "PG targetは旧世代recoverで再利用できません")
             require(request["fingerprint"] == operation["fingerprint"]
                     and digest(canonical({"command": request["command"], "payload": request["payload"]})) == operation["fingerprint"]
                     and request["operationId"] == target and request["old"]["id"] == row["id"]
