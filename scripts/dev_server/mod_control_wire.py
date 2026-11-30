@@ -337,6 +337,8 @@ def correlate_grant(hello_frame: bytes, grant_frame: bytes, descriptor_raw: byte
 
 def correlate_binding(frame: bytes, descriptor_raw: bytes, *, owner: dict, management: dict) -> dict:
     """認証境界が固定したdescriptor/M/GRANTと後続requestを照合する。入力を認証済みに変換しない。"""
+    descriptor = decode_descriptor(descriptor_raw)
+    _require(descriptor["version"] == 1, "PG承認にはwire3の独立profile contextが必要です")
     return _correlate_binding_value(decode_frame(frame), descriptor_raw, owner=owner, management=management)
 
 

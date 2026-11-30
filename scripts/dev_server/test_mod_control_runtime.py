@@ -290,23 +290,19 @@ class ManagedRuntimeTests(unittest.TestCase):
         self.assertEqual('COMPLETION', wire.decode_frame_v3(saved)['phase'])
 
     def test_pg_stop_budget_covers_mod_stages_and_preserves_shorter_deadline(self):
-        for selected in (None, 12):
-            with self.subTest(selected=selected):
+        for pg, selected, budget in ((True, None, 600), (True, 12, 12), (False, None, 30)):
+            with self.subTest(pg=pg, selected=selected):
                 self.setUp()
                 f = self.running()
-                f.runtime.postgresql = {'slot-a': Mock()}
-                now = time.monotonic()
+                f.runtime.postgresql = {'slot-a': Mock()} if pg else {}
+                now = 1000.0
                 if selected is not None:
                     self.session['game_exit_input'] = {'deadline': now + selected}
                 f.channel.receive_frame.side_effect = [self.stop_frames()[0], TimeoutError('Requested未到達')]
                 f.channel.send_frame.side_effect = lambda raw, deadline: len(raw)
-                self.managed._serve('slot-a', self.session)
-                deadline = self.session['stop_deadline']
-                if selected is None:
-                    self.assertGreaterEqual(deadline, now + 600)
-                    self.assertLess(deadline, time.monotonic() + 600)
-                else:
-                    self.assertEqual(now + selected, deadline)
+                with patch('dev_server.mod_control_runtime.time.monotonic', return_value=now):
+                    self.managed._serve('slot-a', self.session)
+                self.assertEqual(now + budget, self.session['stop_deadline'])
                 self.assertIsInstance(self.session['error'], TimeoutError)
                 self.assertEqual('RECOVERY_REQUIRED', f.row()['state'])
 

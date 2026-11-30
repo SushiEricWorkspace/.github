@@ -1,6 +1,6 @@
 # PG参照・承認profileと秘密slot（S2）
 
-正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `3d4b28b65b7b565b37bec00316914aa64029166b`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
+正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `21c874e7172ff9486a8e472c5c448c8ffeece49d`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
 
 ## 非秘密参照
 
@@ -16,7 +16,7 @@ settingsはDataの公開`PostgresOfflineLookupSettings` format 1をそのまま�
 
 PGの`freeze --managed-profile PROFILE`はv2だけを`launch/managed-postgresql-candidate.json`へ保存する。候補は実exportのclasspath・JVM引数・DLI/remapに一致する必要がある。候補なしのfreezeも可能。旧runtimeへv2、PGへv1、旧候補の混入は拒否する。候補収録は承認や起動許可ではない。
 
-固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3で、旧GRANT/wire2承認を流用しない。S4作業中のBOUND/SAVE相関はこの固定vectorを検証する。WindowsのnativeSourcesは固定Modの全module FILE集合を正本とする。S4では後述する固定JNAと独立JDK閉包に承認を結ぶ。M実測から期待配列を生成しない。macOSの実native承認は未対応として通常PG承認入口で拒否する。
+固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3で、旧wire1/wire2の入口・承認を流用しない。S4作業中のBOUND/SAVE相関はこの固定vectorを検証する。WindowsのnativeSourcesは固定Modの全module FILE集合を正本とする。S4では後述する固定JNAと独立JDK閉包に承認を結ぶ。M実測から期待配列を生成しない。macOSの実native承認は未対応として通常PG承認入口で拒否する。
 
 ## 作用前受付API
 
@@ -89,7 +89,7 @@ Windhawk除外済みの連絡後に独立閉包を再生成し、実P/Mのprepar
 
 ### Windows side-by-side assemblyの独立承認
 
-System32の許可条件は維持し、実GetWindowsDirectoryW配下WinSxSのassembly directory直下FILEだけをwindows-sxs出典で個別記録する。directory名のarch/name/publicKeyToken/versionを同名Manifests manifestのidentityと照合し、manifest hashとnativeの正規path/SHA-256/volume ID/FILE IDを閉包へ束縛する。WinSxS全体・directory・wildcardやfilenameだけの許可は行わない。MのFILE集合は独立期待値と完全一致を要求する。OS更新でassembly versionが変われば閉包の再承認が必要になる。
+System32の許可条件は維持し、実GetWindowsDirectoryW配下WinSxSのassembly directory直下FILEだけをwindows-sxs出典で個別記録する。directory名のarch/name/publicKeyToken/versionを同名Manifests manifestのidentityと照合し、manifest hashとnativeの正規path/SHA-256/volume ID/FILE IDを閉包へ束縛する。WinSxS全体・directory・wildcardやfilenameだけの許可は行わない。OS更新でassembly versionが変われば閉包の再承認が必要になる。
 
 Java builtinの独立期待値は正式bundleのjdk/release由来完全version・java/release hash・固定homeへ結ぶ。codeSourcesはjava-runtime/java/java-homeの予約tuple、Java modは当該feature版とsourceIds=[java-runtime]だけを要求し、別JDK・予約値流用・他modへの混在を拒否する。実Mの観測配列を期待値へコピーしない。
 
@@ -99,7 +99,7 @@ wire3のPRE_ADMISSION・BOUNDのnativeSourcesは各々非空で、独立expected
 
 DefenderはSHGetKnownFolderPath(FOLDERID_ProgramData)の実root直下Microsoft/Windows Defender/Platform/<単一version directory>/の直下通常FILEだけをwindows-defender出典として許す。reparse・複数hardlink・ProgramDataと別volume・下位directory・他製品を拒否し、個別path/SHA-256/volume/FILE identityを承認itemのartifact/manifest hashへ結ぶ。更新でpath/hash/FILEが変われば再承認が必要で、自動追随しない。System32条件は緩めず、Windhawk等の出典外moduleは承認しない。
 
-独立閉包形式はunapproved監査欄を持つversion 2へ更新した。旧未公開preview承認recordは流用せず再生成する。未承認moduleを実Mが読み込めば部分集合違反で拒否する。新vectorのnativeAllowlistRejectionsも両checkpointで検証する。
+旧未公開preview承認recordは流用せず再生成する。未承認moduleを実Mが読み込めば部分集合違反で拒否する。新vectorのnativeAllowlistRejectionsも両checkpointで検証する。
 
 独立承認fileは閉包と全sourceを含むため、ローカルIPCの64KiBとは別に既存wire3 bodyと同じ4MiBまでを同handle/private/hash検査で読む。通常IPCの上限は変えない。
 

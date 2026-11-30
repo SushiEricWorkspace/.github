@@ -36,6 +36,23 @@ class PostgresqlWireTests(unittest.TestCase):
                     for old in (wire.decode_frame, wire.decode_frame_v2):
                         with self.assertRaises(ValueError): old(request)
 
+    def test_legacy_binding_rejects_pg_stop_block_downgrade(self):
+        value = vectors()
+        for session in value["sessions"]:
+            context = {k:v for k,v in value["contexts"][session["contextId"]].items()
+                       if k in {"descriptorJson", "owner", "management", "expectedEvidence"}}
+            pair = next(p for p in session["pairs"] if p["name"] == "STOP_BLOCK")
+            original = bytes.fromhex(pair["request"]["frameHex"])
+            message = wire.decode_frame_v3(original)
+            with self.subTest(system=session["contextId"]):
+                self.assertEqual("STOP_BLOCK", wire.correlate_binding_v3(original, context)["phase"])
+                message["version"] = 1
+                downgraded = frame(message)
+                self.assertEqual("STOP_BLOCK", wire.decode_frame(downgraded)["phase"])
+                with self.assertRaisesRegex(ValueError, "PG承認にはwire3"):
+                    wire.correlate_binding(downgraded, context["descriptorJson"].encode(),
+                        owner=context["owner"], management=context["management"])
+
     def test_other_database_owner_and_save_point_are_rejected(self):
         value = vectors()
         context = {k:v for k,v in value["contexts"]["Windows"].items()
