@@ -131,7 +131,7 @@ class PostgresqlRuntime:
         require(not row["writers"] and not row["children"], "writer/childが残っています")
         return row
 
-    def prepare(self, payload, operation, *, dry_run=False):
+    def prepare(self, payload, operation, *, dry_run=False, initial_data=None, deadline=None):
         """既存generationは上書きせず、S3のworld実体を移動せずに世代を完成させる。"""
         allocation = payload["allocationOperationId"]
         request, receipt = self._allocation(allocation)
@@ -141,15 +141,23 @@ class PostgresqlRuntime:
         generation = Path(request["worldRoot"]).parent
         active = generation.parent.parent / "active.json"
         plain_path(active)
-        require(not active.exists(), "未登録のactive世代を上書きできません")
+        with self.registry.transaction(read_only=True) as connection:
+            old = self._row(connection, token)
+            require(old["state"] == "LEASED_STOPPED" and not old["pending"], "停止済み枠が必要です")
+        replacing = old["generation"] is not None
+        require(not replacing or request["purpose"] == "RESTORE_EMPTY", "既存世代の置換はRESTORE_EMPTYだけです")
+        if replacing:
+            self.registry.runtime._active_generation(old)
+        else:
+            require(not active.exists(), "未登録のactive世代を上書きできません")
+        old_active = regular_bytes(active) if replacing else None
         bundle = self.registry.root / "artifacts" / request["artifactId"]
         manifest = verify_bundle(bundle)
         require(manifest["layoutId"] == POSTGRESQL_LAYOUT_ID and manifest["schemaVersion"] == 3, "PG bundleが必要です")
         require(payload["acceptEula"] is True, "EULA同意が必要です")
-        deadline = time.monotonic() + self.prepare_timeout_seconds
-        with self.registry.transaction(read_only=True) as connection:
-            old = self._row(connection, token)
-            require(old["state"] == "LEASED_STOPPED" and not old["pending"] and old["generation"] is None, "初回の停止済み枠が必要です")
+        local_deadline = time.monotonic() + self.prepare_timeout_seconds
+        deadline = local_deadline if deadline is None else min(local_deadline, deadline)
+        self._deadline(deadline)
         if dry_run: return dict(dryRun=True, wouldExecute="prepare", instanceId=old["id"])
         journal = self.registry.generation._journal(operation)
         require(not journal.exists() and not (generation / "generation.json").exists(), "既存又は失敗世代を再使用できません")
@@ -180,13 +188,20 @@ class PostgresqlRuntime:
                     self.registry.generation._write_tree(generation, "runtime/" + name, regular_bytes(bundle / name))
                 declaration = next(d for d in self.registry.inventory["instances"] if d["instanceId"] == old["id"])
                 import secrets
-                values = {"level-name": "world", "level-seed": payload["seed"], "server-ip": declaration["minecraftBind"],
+                from .snapshot_data import properties
+                values = properties(initial_data["server.properties"]) if initial_data is not None else {"level-seed": payload["seed"]}
+                require(values.get("level-name", "world") == "world", "復元設定のworld名が一致しません")
+                values.update({"level-name": "world", "server-ip": declaration["minecraftBind"],
                     "server-port": declaration["ports"]["minecraft"], "enable-rcon": "true", "rcon.port": declaration["ports"]["rcon"],
-                    "rcon.password": secrets.token_hex(24), "online-mode": "true", "enable-query": "false"}
+                    "rcon.password": secrets.token_hex(24), "online-mode": "true", "enable-query": "false"})
                 write = self.registry.generation._write_tree
                 write(generation, "server.properties", "".join(f"{k}={v}\n" for k,v in sorted(values.items())).encode())
                 write(generation, "eula.txt", b"eula=true\n")
                 write(generation, "config/SushiEricServerMod/management/config.yml", f"port: {declaration['ports']['management']}\n".encode())
+                if initial_data is not None:
+                    for name, raw in initial_data.items():
+                        if name not in {"server.properties", "config/SushiEricServerMod/management/config.yml"}:
+                            write(generation, name, raw)
                 shop = generation / "config/SushiEricServerMod/shop_data"
                 if request["purpose"] == "NEW_GAME": storage.mkdir(shop)
                 else: require(shop.is_dir(), "採用済みshopがありません")
@@ -214,7 +229,7 @@ class PostgresqlRuntime:
                 result = dict(instanceId=old["id"], generation=payload["generationId"], artifactId=payload["artifactId"],
                     prepared=True, snapshotClean=False, operationId=operation)
                 self._unchanged_allocation(request, receipt)
-                require(not active.exists(), "切替前に別activeが公開されました")
+                require((regular_bytes(active) if active.exists() else None) == old_active, "切替前に別activeが公開されました")
                 with self.registry.transaction() as connection:
                     self._preparing(connection, token, old, operation, fingerprint, request, receipt)
                 self._deadline(deadline)
@@ -225,7 +240,7 @@ class PostgresqlRuntime:
                 with self.registry.transaction() as connection:
                     self._preparing(connection, token, old, operation, fingerprint, request, receipt)
                     self._deadline(deadline)
-                    connection.execute("UPDATE instances SET generation=?,artifact=?,generation_bound=1,state='READY',pending=0 WHERE id=?",
+                    connection.execute("UPDATE instances SET generation=?,artifact=?,generation_bound=1,state='READY',pending=0,run_id=NULL,runtime_proof=NULL,clean_proof=NULL WHERE id=?",
                                        (payload["generationId"], payload["artifactId"], old["id"]))
                     connection.execute("UPDATE runtime_operations SET status='COMPLETED',response=? WHERE id=?", (json.dumps(result), operation))
                     connection.execute("DELETE FROM reservations WHERE operation=? AND reference=?",
@@ -238,7 +253,8 @@ class PostgresqlRuntime:
                     connection.execute("UPDATE runtime_operations SET status='RECOVERY_REQUIRED' WHERE id=? AND fingerprint=?",
                                        (operation, fingerprint))
                     current = dict(self.registry._instance(connection, old["id"]))
-                    if all(current[k] == old[k] for k in ("lease", "epoch", "run_id")) and current["generation"] in (old["generation"], payload["generationId"]):
+                    if (all(current[k] == old[k] for k in ("lease", "epoch")) and current["run_id"] in (old["run_id"], None)
+                            and current["generation"] in (old["generation"], payload["generationId"])):
                         connection.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=MAX(pending,1) WHERE id=?", (old["id"],))
                 raise
 

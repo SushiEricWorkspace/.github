@@ -316,7 +316,7 @@ def run(args):
                     process.stdin.close()
                     process.stdout.close()
                     for reader in threads: reader.join(timeout=1)
-        if args.restore_adopt:
+        if args.restore_adopt or args.media_restore:
             bootstrap("""INSERT INTO players VALUES('00000000-0000-0000-0000-000000000148');
               INSERT INTO transactions(request_id,request_sha256,occurred_at_epoch_second,occurred_at_nano,kind,state)
                 VALUES('00000000-0000-0000-0000-000000000148',repeat('a',64),1,0,'MONEY','PREPARED');
@@ -342,7 +342,7 @@ def run(args):
         restore_world = Path(restore_request["worldRoot"])
         restore_world.mkdir(parents=True)
         make_private(restore_world, directory=True)
-        target_shop = restore_world.parent / ("config/SushiEricServerMod/shop_data" if args.restore_adopt else "shop_data")
+        target_shop = restore_world.parent / ("config/SushiEricServerMod/shop_data" if (args.restore_adopt or args.media_restore) else "shop_data")
         target_shop.mkdir(parents=True)
         make_private(target_shop, directory=True)
         restore_profiles = dict(admin=profiles["admin"], maintenance=profile("restore_maintenance", "allocation_restore", "restore"))
@@ -371,6 +371,13 @@ def run(args):
             restore_settings=restore_settings,
             session_source=args.bundle / "adapter/PostgresAllocationSession.java" if args.bundle else None)
         restore_control = PostgresqlAllocation(registry, restore_backend)
+        if args.media_restore:
+            if args.bundle is None: raise RuntimeError("S3受入には正式bundleが必要です")
+            from dev_server.postgresql_media_restore_fixture import accept_media_restore
+            accept_media_restore(args, registry, token, backend, source_lookup, restore_backend, restore_request,
+                restore_raw, restore_cap_raw, approval, bootstrap, result_record, profile, protect, classpath)
+            (root / "acceptance.json").write_bytes(canonical(result_record))
+            return
         if args.restore_adopt:
             if args.bundle is None: raise RuntimeError("S5受入には正式bundleが必要です")
             from dev_server.postgresql_restore_fixture import accept_restore
@@ -444,6 +451,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--prepared-tools", type=Path)
     parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--media-restore-normal", action="store_true", help="S3正常系だけを新規fixtureで再受入する")
+    parser.add_argument("--media-restore", action="store_true", help="#54 S3の登録媒体復元fixtureを実行する")
     parser.add_argument("--snapshot-media", action="store_true", help="#54 S2の限定媒体fixtureを実行する")
     parser.add_argument("--restore-adopt", action="store_true", help="S5の限定全体復元fixtureも実行する")
     run(parser.parse_args())

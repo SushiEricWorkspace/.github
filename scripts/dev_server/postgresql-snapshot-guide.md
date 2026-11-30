@@ -1,6 +1,6 @@
-# PostgreSQL媒体の採取（#54 S2）
+# PostgreSQL媒体の採取と復元（#54 S2/S3）
 
-PG layout v2の正常停止点から、公開Snapshot APIのworld/shop/custom dumpと、管理側のportable追加fileを一組で保存します。復元・reset・candidate/template公開は後続スライスまで拒否します。#64のH認証生成・監督・汎用sessionは実装しません。
+PG layout v2の正常停止点から、公開Snapshot APIのworld/shop/custom dumpと、管理側のportable追加fileを一組で保存します。復元は独立承認されたRESTORE_EMPTY専用入口を使います。reset・candidate/template公開は後続スライスまで拒否します。#64のH認証生成・監督・汎用sessionは実装しません。
 
 ## 登録と入口
 
@@ -57,4 +57,38 @@ port・生成名・secret配置・TLS・容量・期限は独立した運用入�
 
 helper/tool終了・応答喪失・期限/容量不足・差替え・copy/dump/検証/close/公開失敗では、原本・途中媒体・journal・全予約を保持しRECOVERY_REQUIREDとします。maintenanceやdirtyを自動正常化せず、DB/媒体削除・同target再試行もしません。完成媒体があってもRegistry未登録なら登録済みverifyとして成功させません。
 
-単体テストは実FS/Registryと専用fakeで障害を注入します。Windows専用PGでは公開writerの正常点と実Snapshot helper/toolを使い、OS lock・DB fence/marker・transaction不在・実archiveとlive/dirty拒否を確認します。この公開writer fixtureを実Mod本人認証の再受入とは扱いません。macOS・別媒体復元・restore/adopt・実P/M接続の後続受入は、それぞれの結果で区別します。
+単体テストは実FS/Registryと専用fakeで障害を注入します。Windows専用PGでは公開writerの正常点と実Snapshot helper/toolを使い、OS lock・DB fence/marker・transaction不在・実archiveとlive/dirty拒否を確認します。この公開writer fixtureを実Mod本人認証の再受入とは扱いません。macOS・別媒体リハーサル・実P/M接続の後続受入は、それぞれの結果で区別します。
+
+## 登録媒体からの復元（S3）
+
+Pは公開RestoreHost用のtarget/failed lookup、公開observeFailureの結果、未使用DB/role、新generation、capacity approvalを独立に用意します。#148のRESTORE_EMPTY承認を再利用し、媒体CLIが接続先・秘密・DB名を自動生成しません。snapshot_backendは採取元の固定PostgresqlSnapshotBackendです。復元先の固定tool/runtimeも元媒体と同一である必要があります。
+
+    registry.generation.configure_postgresql_restore(
+        instance_id, restore_backend, game_profile,
+        snapshot_backend=snapshot_backend,
+        request_raw=allocation_request_raw,
+        capacity_raw=capacity_raw,
+        capacity_sha256=capacity_sha256,
+        capacity_approval=capacity_approval,
+        timeout_seconds=timeout_seconds,
+    )
+    result = registry.execute("restore", {
+        **token, "snapshotId": snapshot_id,
+        "artifactId": artifact_id, "generationId": new_generation,
+        "acceptEula": True,
+    }, operation_id=operation_id)
+
+allocation_request_rawはpurpose=RESTORE_EMPTY、snapshotSha256は内側Data manifest hashです。operation_idはその割当UUIDと異なるIDを使います。外側manifestはRegistryの登録hashで検証し、内側pathは登録媒体のpostgresql/へ限定します。旧形式や別artifactへの変換、reset/templateはこの入口で行いません。元instanceはLEASED_STOPPED、全writer/child/待受予約が不在でなければ拒否します。既存activeがある場合、保持するfailed bindingとの完全一致を要求します。
+
+1. 元lease/epoch/run/generation/artifactと登録媒体を確認し、原本snapshot・artifact・元/新generationを親操作で保持します。
+2. #148がcluster/DB/generationを予約し、template0の未初期化DB、閉じたgame CONNECT、限定owner/ACLを作って公開RestoreSessionを開きます。
+3. 容量・配置を復元直前に再確認し、固定pg_restoreを保持したarchive fdから実行します。customの全schema/data/post-dataを単一transactionで復元し、filter・clean・create・任意optionは使いません。
+4. Data planのworld/shop全fileと空directoryを新規targetへコピーし、集合・型・hashを照合します。元媒体・tool・profile・receiptの束縛も維持します。
+5. ownerの下でPUBLIC権限を除き、maintenanceを限定権限へ整えて、同じ生存sessionの公開adoptを一度だけ呼びます。#142のDB/schema/ACL/sequence検証と#143 identity採用は公開adopt内部に委ね、内部SQLを複製しません。
+6. 公開adoptの正常記録後にgameの通常DML権限を設定します。maintenanceのowner所属とCONNECTは閉じ、game CONNECTも閉じたままにします。最終receipt readback・容量・期限は既存のcluster予約中に確認します。
+7. 採用済みreceiptを使って既存prepareがruntime・portable追加file・新しいinstance専用設定を構築し、元activeを前後照合して新世代へ切り替えます。元のseed・portable設定は保存し、port/RCON秘密/管理portを生成し直します。元世代/DBを削除しません。
+8. 正常記録・実DB OID/CONNECT・容量・期限・Registryを照合後、親操作を確定します。game CONNECTは既存start gateだけが解放します。
+
+I/O中はRegistry transactionを保持しません。Dataが同一worldの所有lockを正規directory順で取得・保持し、同一sessionの終了・失効後は復元先を再利用しません。途中restore・ACL/adopt/正常記録/世代構築/応答喪失では原本と失敗target・journal・保持参照を残しRECOVERY_REQUIREDにします。旧recoverのresume/rollbackでPG媒体targetや予約を解除しません。
+
+Windows実PG受入ではCOMMITTED履歴・FK/trigger/Flyway・identity・sequenceを含む全体archiveを使います。元M認証とstart contextだけが限定fixtureであり、実Mod本人による採取/起動受入とは区別します。順序mutation・応答喪失・記録後失敗・容量不足は実Registry/専用fakeでも検証し、共有diskを枯渇させません。

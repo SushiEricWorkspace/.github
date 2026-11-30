@@ -45,6 +45,7 @@ class PostgresAllocationFixture {
                 saved = game.completeSave(new PostgresGameSaveEvidence(game.prepareSave(), PostgresSaveCompletion.COMPLETE,
                     PostgresSaveCompletion.COMPLETE, PostgresSaveCompletion.COMPLETE, hash(worldBytes), hash(playerBytes)));
             }
+            Files.write(output.resolve("source-point.json"), PostgresRunCodec.INSTANCE.encode(saved.getState()), StandardOpenOption.CREATE_NEW);
             var runtime = new PostgresSnapshotRuntime(args[4], args[5], args[6], args[6]);
             Path media = output.resolve("snapshot");
             try (var session = PostgresSnapshotHost.Companion.approve(lookup, media, runtime)

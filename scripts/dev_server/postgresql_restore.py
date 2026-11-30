@@ -16,9 +16,10 @@ class PostgresqlRestore:
 
     各callbackは実処理の全終端後だけ証拠hashを返す。実schema/ACL/identity検証は公開adoptが担う。
     """
-    def __init__(self, registry, backend, *, restore_media, verify_contents, set_permissions, configure_runtime):
+    def __init__(self, registry, backend, *, restore_media, verify_contents, set_permissions, configure_runtime, before_adopt=None):
         self.registry, self.backend = registry, backend
         self.configure_runtime = configure_runtime
+        self.before_adopt = before_adopt
         self.steps = (("restore", restore_media), ("contents", verify_contents), ("permissions", set_permissions))
 
     def restore(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline):
@@ -82,6 +83,9 @@ class PostgresqlRestore:
                 pgRestoreVersion=snapshot["plan"]["runtime"]["pgRestoreVersion"],
                 wholeDatabase="COMPLETE", contents="COMPLETE", permissions="COMPLETE",
                 toolResultSha256=digest(canonical(hashes)))
+            if self.before_adopt is not None:
+                self.before_adopt(deepcopy(original), deepcopy(evidence), deadline)
+                check()
             storage.write(journal / "adopt-attempt.json", canonical(evidence))
             result = self.backend.adopt(evidence, deadline=deadline)
             check()
