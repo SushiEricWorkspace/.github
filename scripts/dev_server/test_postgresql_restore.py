@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 from .build_inputs import canonical, digest
@@ -126,15 +127,66 @@ class RestoreTests(unittest.TestCase):
         self.held()
 
 
-    def test_final_readback_failure_after_registry_completion_keeps_db_generation(self):
-        with patch("dev_server.postgresql_restore.PostgresqlAllocation.receipt",side_effect=OSError("完了記録後readback失敗fake")):
-            with self.assertRaises(OSError):self.run_restore()
-        row,refs,instance=self.f.recorded()
-        self.assertEqual("RECOVERY_REQUIRED",row["status"])
-        self.assertEqual(2,len(refs))
-        self.assertEqual(1,instance["pending"])
-        self.assertEqual("RECOVERY_REQUIRED",instance["state"])
+    def test_final_readback_runs_before_cluster_release(self):
+        real = allocation_tests.PostgresqlAllocation.receipt
+        def readback(control, operation):
+            row, refs, instance = self.f.recorded()
+            self.assertEqual("ALLOCATED", row["status"])
+            self.assertEqual(3, len(refs))
+            self.assertEqual(1, instance["pending"])
+            self.assertFalse(self.f.backend.active)
+            return real(control, operation)
+        with patch("dev_server.postgresql_restore.PostgresqlAllocation.receipt", readback):
+            self.assertEqual("ADOPTED", self.run_restore()["state"])
+        row, refs, instance = self.f.recorded()
+        self.assertEqual("COMPLETED", row["status"])
+        self.assertEqual(2, len(refs))
+        self.assertEqual(0, instance["pending"])
 
+    def test_final_readback_failure_keeps_all_reservations_and_blocks_same_cluster(self):
+        with patch("dev_server.postgresql_restore.PostgresqlAllocation.receipt", side_effect=OSError("最終readback失敗fake")):
+            with self.assertRaises(OSError): self.run_restore()
+        self.held()
+        self.assertEqual("RECOVERY_REQUIRED", self.f.recorded()[2]["state"])
+        acquired = self.f.registry.execute("acquire", dict(instanceId="persistent-02", owner="fixture-other", ttlSeconds=3600),
+                                          operation_id=str(uuid.uuid4()))
+        token = {k: acquired[k] for k in ("instanceId", "leaseId", "epoch")}
+        token["expectedGeneration"] = None
+        request = deepcopy(self.request)
+        request.update(purpose="NEW_GAME", operationId=str(uuid.uuid4()), snapshotSha256=None, databaseName="restore_other")
+        request["target"] = {k: str(uuid.uuid4()) for k in request["target"]}
+        request["worldRoot"] = str(self.f.root / "instances/persistent-02/generations" / request["target"]["generation"] / "world")
+        raw = canonical(request)
+        capacity = json.loads(self.cap)
+        capacity["operation"] = {k: deepcopy(request[k]) for k in ("purpose", "operationId", "target", "snapshotSha256")}
+        capacity["operation"]["requestSha256"] = digest(raw)
+        cap = canonical(capacity)
+        backend = allocation_tests.FakeBackend()
+        control = allocation_tests.PostgresqlAllocation(self.f.registry, backend)
+        with self.assertRaisesRegex(ContractError, "cluster/targetは予約中"):
+            with control.allocate(token, raw, cap, digest(cap), capacity_approval=self.approval, deadline=time.monotonic()+20):
+                self.fail("別instanceへ同clusterを割当")
+        self.assertFalse(backend.created)
+        self.held()
+
+    def test_final_status_mismatch_keeps_all_reservations(self):
+        with patch("dev_server.postgresql_restore.PostgresqlAllocation.receipt", return_value=dict(state="ALLOCATED_EMPTY")):
+            with self.assertRaisesRegex(ContractError, "採用完了receipt"):
+                self.run_restore()
+        self.held()
+
+    def test_final_readback_deadline_keeps_all_reservations(self):
+        real = allocation_tests.PostgresqlAllocation.receipt
+        with patch("dev_server.postgresql_restore.time.monotonic", return_value=100) as clock:
+            def readback(control, operation):
+                result = real(control, operation)
+                clock.return_value = 1001
+                return result
+            with patch("dev_server.postgresql_restore.PostgresqlAllocation.receipt", readback):
+                with self.assertRaisesRegex(ContractError, "期限"):
+                    self.control.restore(self.f.token, self.raw, self.cap, digest(self.cap),
+                                         capacity_approval=self.approval, deadline=1000)
+        self.held()
 
     def test_runtime_permissions_failure_after_adopt_keeps_all_reservations(self):
         def failed(receipt,deadline):raise OSError("採用後runtime ACL失敗fake")

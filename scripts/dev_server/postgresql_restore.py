@@ -26,8 +26,22 @@ class PostgresqlRestore:
         require(request["purpose"] == "RESTORE_EMPTY", "復元にはRESTORE_EMPTYが必要です")
         allocation = PostgresqlAllocation(self.registry, self.backend)
         result = None
+        final = None
+        def confirm_adoption():
+            nonlocal final
+            try:
+                final = allocation.receipt(request["operationId"])
+                require(final["state"] == "ADOPTED" and final["data"]["status"] == result["status"], "採用完了receiptが一致しません")
+                require(time.monotonic() < deadline, "採用結果返却前に期限を超過しました")
+            except BaseException:
+                with self.registry.transaction() as c:
+                    c.execute("UPDATE runtime_operations SET status='RECOVERY_REQUIRED' WHERE id=?", (request["operationId"],))
+                    current = self.registry._instance(c, token["instanceId"])
+                    if current["lease"] == token["leaseId"] and current["epoch"] == token["epoch"]:
+                        c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=MAX(pending,1) WHERE id=?", (token["instanceId"],))
+                raise
         with allocation.allocate(token, request_raw, capacity_raw, capacity_sha256,
-                capacity_approval=capacity_approval, deadline=deadline) as receipt:
+                capacity_approval=capacity_approval, deadline=deadline, confirm_adoption=confirm_adoption) as receipt:
             original = deepcopy(receipt)
             journal = self.registry.root / "manager/operations" / ("pg-" + request["operationId"])
             reservation = json.loads(regular_bytes(journal / "reservation.json"))
@@ -79,16 +93,4 @@ class PostgresqlRestore:
             _hash(runtime_proof)
             check()
             storage.write(journal / "runtime-permissions-complete.json", canonical(dict(proofSha256=runtime_proof)))
-        # scope終了時の実DB/容量/期限とRegistry完了まで確認してからのみ返す。
-        try:
-            final = allocation.receipt(request["operationId"])
-            require(final["state"] == "ADOPTED" and final["data"]["status"] == result["status"], "採用完了receiptが一致しません")
-            require(time.monotonic() < deadline, "採用結果返却前に期限を超過しました")
-            return final
-        except BaseException:
-            with self.registry.transaction() as c:
-                c.execute("UPDATE runtime_operations SET status='RECOVERY_REQUIRED' WHERE id=?", (request["operationId"],))
-                current = self.registry._instance(c, token["instanceId"])
-                if current["lease"] == token["leaseId"] and current["epoch"] == token["epoch"]:
-                    c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=MAX(pending,1) WHERE id=?", (token["instanceId"],))
-            raise
+        return final
