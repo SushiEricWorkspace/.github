@@ -4,7 +4,7 @@ import io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRest
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** 公開RestoreHostの同一sessionを保持する限定maintenance入口。媒体実行/adoptは受け付けない。 */
+/** 公開RestoreHostの同一sessionを保持する限定maintenance入口。媒体実行はcallerへ残し、完了証拠のadoptだけを同じsessionへ渡す。 */
 class PostgresAllocationSession {
     public static void main(String[] args) {
         try {
@@ -15,12 +15,23 @@ class PostgresAllocationSession {
                 System.out.write('\n');
                 System.out.flush();
                 if (System.out.checkError()) throw new java.io.IOException();
-                // close以外の要求・EOF・媒体なしのadoptを成功として扱わない。
-                byte[] close = System.in.readNBytes(6);
-                if (!java.util.Arrays.equals(close, "close\n".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
-                    throw new IllegalArgumentException();
+                var input = new java.io.BufferedReader(new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
+                String command = input.readLine();
+                if (command != null && command.startsWith("adopt ") && command.length() <= 65536) {
+                    var evidence = PostgresRestoreCodec.INSTANCE.decodeEvidence(command.substring(6).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    var status = session.adopt(evidence);
+                    System.out.write(io.github.sushiericworkspace.sushiericdatamodel.database.run.PostgresRunCodec.INSTANCE.encode(status.getState()));
+                    System.out.write('\n');
+                    System.out.flush();
+                    if (System.out.checkError()) throw new java.io.IOException();
+                    command = input.readLine();
+                }
+                if (!"close".equals(command)) throw new IllegalArgumentException();
             }
         } catch (Exception failure) {
+            // 既知の分類だけを返し、接続情報を含み得るmessage/stackは公開しない。
+            String code = "復元objectのACLが閉じていません".equals(failure.getMessage()) ? "RESTORE_ACL" : "HOST_FAILURE";
+            System.out.println("{\"error\":\"" + code + "\"}");
             System.exit(3);
         }
     }
