@@ -16,7 +16,7 @@ import uuid
 from .build_inputs import canonical, digest, regular_bytes
 from .local_ipc import plain_path
 from .postgresql_backend import child_environment
-from .postgresql_context import approve_settings, canonical_uuid, require, validate_libpq_request
+from .postgresql_context import approve_settings, canonical_uuid, require, require_outside, validate_libpq_request
 from .postgresql_secrets import credentials, private_file
 from . import storage
 
@@ -32,6 +32,7 @@ class PostgresqlSnapshotBackend:
         self.settings = approve_settings(canonical(settings), settings_sha256, binding=settings["binding"],
             connection=backend.profiles["maintenance"]["connection"], data_roots=backend.data_roots)
         self.settings_sha256 = settings_sha256
+        self.data_roots = list(backend.data_roots)
         self.source = backend.session_source.with_name("PostgresSnapshotSession.java")
         require(str(self.source) in backend.host_files, "固定bundleにSnapshot helperがありません")
         profile = backend.profiles["maintenance"]
@@ -40,10 +41,23 @@ class PostgresqlSnapshotBackend:
         self.profile = deepcopy(profile)
         self._verify()
 
+    def approve_roots(self, data_roots):
+        """採取側が把握する実管理rootを、秘密と固定設定の分離・保持条件へ加える。"""
+        roots = list(dict.fromkeys(map(str, [*self.data_roots, *self.backend.data_roots, *data_roots,
+            self.settings["binding"]["worldRoot"], self.settings["shop"]["root"]])))
+        require_outside(self.backend.settings_root, roots)
+        for profile in self.backend.profiles.values():
+            for name in ("secretRoot", "secretFile", "passfile"):
+                require_outside(profile[name], roots)
+        approve_settings(canonical(self.settings), self.settings_sha256, binding=self.settings["binding"],
+            connection=self.backend.profiles["maintenance"]["connection"], data_roots=roots)
+        self.data_roots = roots
+
     def _verify(self):
         self.backend._verify_files()
         require(digest(canonical(self.settings)) == self.settings_sha256
                 and self.backend.profiles["maintenance"] == self.profile, "採取設定/profileが承認後に変更されました")
+        self.approve_roots(self.data_roots)
         validate_libpq_request(self.profile["connection"], self.settings["connection"],
             passfile=self.profile["passfile"], requested_passfile=self.profile["passfile"], environment=dict(os.environ))
         self.dump = Path(self.backend.tools["directory"]) / ("pg_dump.exe" if os.name == "nt" else "pg_dump")
@@ -96,7 +110,7 @@ class PostgresqlSnapshotBackend:
         point = self.backend.settings_root / (operation + "-snapshot-point.json")
         storage.write(path, canonical(self.settings))
         storage.write(point, expected)
-        roots = [*self.backend.data_roots, directory]
+        roots = [*self.data_roots, directory]
         with credentials(self.settings, self.profile["passfile"], data_roots=roots), \
                 private_file(self.backend.settings_root, path, data_roots=roots), \
                 private_file(self.backend.settings_root, point, data_roots=roots):

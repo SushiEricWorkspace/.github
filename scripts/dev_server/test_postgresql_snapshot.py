@@ -33,6 +33,9 @@ class FakeSnapshot:
         self.closed = False
         self.calls = []
 
+    def approve_roots(self, roots):
+        self.test.assertEqual([self.test.registry.root, self.test.generation], roots)
+
     def step(self, name):
         if self.test.depth: raise AssertionError("Registry tx内のI/O")
         self.calls.append(name)
@@ -223,6 +226,59 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(operation)
         self.assertFalse(reservations)
         self.assertNotIn("open", self.backend.calls)
+
+    def test_omitted_manager_root_does_not_allow_real_credential_files_into_media(self):
+        from .postgresql_snapshot_backend import PostgresqlSnapshotBackend
+        from .postgresql_secrets import credentials
+        from . import test_postgresql_snapshot_backend as backend_tests
+        fixture = backend_tests.SnapshotBackendTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        underlying = fixture.backend
+        vault = self.generation / "config/SushiEricServerMod/player_data/vault"
+        storage.mkdir(vault)
+        secret, passfile = vault / "settings.json", vault / "connection.data"
+        storage.write(secret, b"dedicated-fixture-password")
+        settings = deepcopy(fixture.settings)
+        settings.update(binding=self.binding, shop=self.backend.settings["shop"],
+            allocationOperationId=self.backend.settings["allocationOperationId"],
+            allocationRequestSha256=self.backend.settings["allocationRequestSha256"],
+            capacityConfirmationSha256=self.backend.settings["capacityConfirmationSha256"],
+            secretRoot=str(vault), secretFile=str(secret))
+        settings["connection"].update(database="source_db", role="maintenance")
+        storage.write(passfile, (":".join(settings["connection"][k] for k in ("host", "port", "database", "role"))
+            + ":dedicated-fixture-password\n").encode())
+        underlying.data_roots = [self.root / "pg-data"]
+        underlying.profiles["maintenance"] = {k: deepcopy(settings[k]) for k in ("connection", "secretRoot", "secretFile")}
+        underlying.profiles["maintenance"]["passfile"] = str(passfile)
+        approved = PostgresqlSnapshotBackend(underlying, settings, digest(canonical(settings)))
+        # 元probeと同じく実ACL/passfile検査を通す。秘密本文は出力しない。
+        with credentials(approved.settings, str(passfile), data_roots=underlying.data_roots):
+            self.backend.settings = approved.settings
+            self.backend.approve_roots = approved.approve_roots
+            with self.assertRaisesRegex(ContractError, "分離"):
+                self.capture()
+        row, operation, refs = self.records()
+        self.assertIsNone(operation)
+        self.assertEqual([], refs)
+        self.assertEqual(("LEASED_STOPPED", 0), (row["state"], row["pending"]))
+        self.assertFalse((self.root / "snapshots" / self.payload["snapshotId"]).exists())
+        self.assertFalse((self.root / ("snapshots/.staging-" + self.operation)).exists())
+        self.assertEqual(b"dedicated-fixture-password", secret.read_bytes())
+
+    def test_real_roots_are_required_before_reservation_or_media(self):
+        with patch.object(self.backend, "approve_roots", side_effect=ContractError("秘密分離fixture")) as approve:
+            with self.assertRaisesRegex(ContractError, "秘密分離"):
+                self.capture()
+        approve.assert_called_once_with([self.registry.root, self.generation])
+        row, operation, reservations = self.records()
+        self.assertEqual("LEASED_STOPPED", row["state"])
+        self.assertEqual(0, row["pending"])
+        self.assertIsNone(operation)
+        self.assertEqual([], reservations)
+        self.assertFalse((self.root / ("snapshots/.staging-" + self.operation)).exists())
+        self.assertFalse((self.root / ("manager/operations/snapshot-" + self.operation)).exists())
+        self.assertEqual([], self.backend.calls)
 
     def test_wrong_db_rejected_before_any_database_action(self):
         self.backend.settings["connection"]["database"] = "other_db"

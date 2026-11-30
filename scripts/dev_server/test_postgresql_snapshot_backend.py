@@ -70,6 +70,31 @@ class SnapshotBackendTests(unittest.TestCase):
         return self.snapshot.session(self.media, b"{}", "00000000-0000-4000-8000-000000000054",
             "a" * 64, self.runtime, deadline=self.deadline)
 
+    def test_actual_roots_separate_all_profiles_passfiles_and_settings(self):
+        manager = self.root / "management"
+        generation = manager / "instances/fixture/generations/new"
+        for role, field in (("maintenance", "secretRoot"), ("maintenance", "secretFile"),
+                            ("maintenance", "passfile"), ("admin", "secretRoot"), ("admin", "secretFile"),
+                            ("admin", "passfile"), (None, "settings_root")):
+            with self.subTest(role=role, field=field):
+                misplaced = generation / "config/SushiEricServerMod/player_data/vault" / field
+                if role is None:
+                    with patch.object(self.backend, "settings_root", misplaced), self.assertRaisesRegex(ContractError, "分離"):
+                        self.snapshot.approve_roots([manager, generation])
+                else:
+                    profile = self.backend.profiles[role]
+                    with patch.dict(profile, {field: str(misplaced)}), self.assertRaisesRegex(ContractError, "分離"):
+                        self.snapshot.approve_roots([manager, generation])
+
+    def test_approved_roots_remain_required_during_secret_hold(self):
+        manager = self.root / "management"
+        generation = manager / "instances/fixture/generations/new"
+        self.snapshot.approve_roots([manager, generation])
+        with patch.object(self.backend, "settings_root", generation / "config/settings"), self.assertRaisesRegex(ContractError, "分離"):
+            self.snapshot._verify()
+        self.assertIn(str(manager), self.snapshot.data_roots)
+        self.assertIn(str(generation), self.snapshot.data_roots)
+
     def test_missing_bundle_helper_is_rejected(self):
         self.backend.host_files.clear()
         with self.assertRaisesRegex(ContractError, "helper"):

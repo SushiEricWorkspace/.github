@@ -51,6 +51,10 @@ layoutは実行世代の既存v2を記録します。そのexcludedPathsは従�
 
 容量確認はformat 1のwrapper（postgresqlとmedia）を独立hashで承認します。postgresqlは既存PG容量形式でpurpose=SNAPSHOT、targetは採取元のdeployment/database/world/generation、snapshotSha256はnullです。requestSha256は元payloadのcanonical hashです。mediaは保存先path・実device/volume測定・fileBytes/archiveBytes/concurrentBytes/marginBytesを記録します。圧縮後dumpサイズから必要量を推測せず、DB/index由来の見積りを使います。同じvolumeではPGと媒体の必要量を合算し、plan入手後・dump直前・正常確定前にも再確認します。
 
+SNAPSHOTは容量確認の用途であり、DB割当要求はNEW_GAME/RESTORE_EMPTYだけを作用前に受理します。
+
+採取時はbackend.data_rootsの申告に加え、実registry.root・実generation・world/shopを秘密分離対象へ必ず追加します。既存の承認・分離検証で全profileのsecretRoot/secretFile/passfileと固定settings領域を検査し、予約・媒体作成前に拒否します。このroot集合は後のtool/秘密保持でも維持します。秘密らしいfilenameの個別除外は行いません。
+
 port・生成名・secret配置・TLS・容量・期限は独立した運用入力で、fixture値を既定値へ流用しません。secret/passfileはroot外の既存保護slotを保持して照合し、子環境にだけ固定passfile参照を渡します。秘密本文をbundle/媒体/Registry/argv/logへ保存しません。
 
 ## 障害と検証範囲

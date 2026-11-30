@@ -140,6 +140,7 @@ class PostgresqlSnapshot:
         require(self.backend.settings["connection"]["database"] == request["databaseName"]
                 and self.backend.settings["connection"]["role"] == request["maintenanceRole"],
                 "採取先DB/roleが元割当と一致しません")
+        self.backend.approve_roots([self.registry.root, generation])
         runtime = self.backend.runtime(deadline)
         point = regular_bytes(Path(settings["binding"]["worldRoot"]) / "sushieric/run-state-v2/current.json",
                               maximum=16 * 1024 * 1024)
