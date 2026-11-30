@@ -268,7 +268,7 @@ class PostgresqlRuntime:
     def stopped(self, row, generation, deadline, *, capacity=True):
         settings, request = self.settings(row, generation)
         state = self.backend.runtime_host("probe", settings, deadline=deadline)
-        require(state["phase"]["type"] in ("new_game", "game_saved"), "dirty/live worldは開始できません")
+        require(state["phase"]["type"] in ("new_game", "game_saved", "offline_edited", "maintenance_complete"), "dirty/live worldは開始できません")
         _, receipt = self._allocation(settings["allocationOperationId"])
         require(state["binding"] == settings["binding"], "正常記録のbindingが変更されました")
         if state["phase"]["type"] == "new_game":

@@ -81,6 +81,7 @@ class PostgresqlBackend:
         classpath = [bundle / name for name in adapter["classpath"]]
         selected = {str(java), str(source), *map(str, classpath)}
         selected.add(str(bundle / "adapter/PostgresRuntimeCli.java"))
+        selected.add(str(bundle / "adapter/PostgresSnapshotSession.java"))
         hashes = {str(bundle / entry["path"]): entry["sha256"] for entry in runtime["files"]
                   if str(bundle / entry["path"]) in selected}
         return cls(artifact_id=runtime["artifactId"], java=java, classpath=classpath, host_files=hashes,

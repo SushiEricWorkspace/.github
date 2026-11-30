@@ -36,6 +36,13 @@ class SnapshotControl:
     """コピーをDB transaction外・instance/deployment lock内で実行する。"""
     def __init__(self, registry):
         self.registry = registry
+        self.postgresql = {}
+
+    def configure_postgresql(self, instance_id, backend, **approval):
+        """Pの独立依存として、採取設定・元要求に束縛した容量確認を登録する。"""
+        from .postgresql_snapshot import PostgresqlSnapshot
+        identifier(instance_id, "instanceId")
+        self.postgresql[instance_id] = PostgresqlSnapshot(self, backend, **approval)
 
     def _clean(self, payload, *, copying=False):
         with self.registry.transaction(read_only=True) as connection:
@@ -89,7 +96,18 @@ class SnapshotControl:
         with self.registry.transaction(read_only=True) as connection:
             row = connection.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,)).fetchone()
             require(row is not None, "NOT_FOUND", "完成snapshotが登録されていません")
-        manifest = verify_snapshot(self.registry.root / "snapshots" / snapshot_id)
+        path = self.registry.root / "snapshots" / snapshot_id
+        raw = regular_bytes(path / "manifest.json")
+        if json.loads(raw).get("schemaVersion") == 2:
+            from .postgresql_snapshot import verify_pg_snapshot
+            instance = json.loads(raw)["cleanStop"]["instanceId"]
+            require(instance in self.postgresql, "PROOF_REQUIRED", "PG媒体の独立検証backendがありません")
+            control = self.postgresql[instance]
+            import time
+            manifest = verify_pg_snapshot(path, control.backend, expected_hash=row["manifest_hash"],
+                deadline=time.monotonic() + control.timeout_seconds)
+        else:
+            manifest = verify_snapshot(path)
         require(manifest["snapshotId"] == snapshot_id and manifest["artifactId"] == row["artifact"]
                 and digest(canonical(manifest)) == row["manifest_hash"],
                 "SNAPSHOT_MISMATCH", "snapshotとRegistryが一致しません")
@@ -109,6 +127,11 @@ class SnapshotControl:
         if not create:
             manifest = self._registered(snapshot_id)
             return {"snapshotId": snapshot_id, "artifactId": manifest["artifactId"], "verified": True, "dryRun": dry_run}
+        require(payload["instanceId"] not in self.registry.runtime.postgresql or payload["instanceId"] in self.postgresql,
+                "PROOF_REQUIRED", "PG採取の独立backend/容量承認が必要です")
+        if payload["instanceId"] in self.postgresql:
+            require(not candidate, "UNSUPPORTED_SNAPSHOT", "PG candidateは後続スライスまで拒否します")
+            return self.postgresql[payload["instanceId"]].capture(payload, operation_id, dry_run=dry_run)
         fingerprint = digest(canonical(payload))
         with self.registry.transaction(read_only=True) as connection:
             for table in ("operations", "runtime_operations", "writer_operations", "reference_operations"):
@@ -124,6 +147,7 @@ class SnapshotControl:
         if candidate:
             source_id = identifier(payload["sourceSnapshotId"], "sourceSnapshotId")
             source_manifest = self._registered(source_id)
+            require(source_manifest["schemaVersion"] == 1, "SNAPSHOT_MISMATCH", "PG媒体を旧candidateへ渡せません")
             require(source_manifest["visibility"] == "private"
                     and source_manifest["cleanStop"]["instanceId"] == row["id"]
                     and source_manifest["cleanStop"]["runId"] == row["run_id"]
@@ -143,6 +167,7 @@ class SnapshotControl:
             require(not path.exists(), "EXISTING_DATA", "snapshot・作業領域・journalを上書きしません")
         layout, sources = (source_manifest["layout"], source_manifest["files"]) if candidate else collect(generation)
         artifact = verify_bundle(generation / "runtime")
+        require(artifact["schemaVersion"] != 3, "PROOF_REQUIRED", "PG runtimeは専用採取入口だけを使用してください")
         require(artifact["artifactId"] == row["artifact"]
                 and digest(regular_bytes(generation / "runtime/runtime.json")) == run["manifestHash"],
                 "ARTIFACT_MISMATCH", "停止したruntimeが変更されています")

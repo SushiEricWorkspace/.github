@@ -5,7 +5,7 @@ import re
 import stat
 
 from .build_inputs import digest, regular_bytes
-from .contracts import LAYOUT_ID, ROOT_FILES, absolute_path, validate_relative_path
+from .contracts import LAYOUT_ID, POSTGRESQL_LAYOUT_ID, POSTGRESQL_ADAPTER, ROOT_FILES, absolute_path, validate_relative_path
 from .local_ipc import plain_path
 from .registry import require
 
@@ -111,18 +111,23 @@ def transform(name: str, data: bytes) -> bytes:
     return data
 
 
-def collect(generation: Path, *, importing: bool = False) -> tuple[dict, list[dict]]:
-    """未知通常ファイルも全worldから収集する。リンク・hardlink・外部DBは拒否する。"""
+def collect(generation: Path, *, importing: bool = False, postgresql: bool = False) -> tuple[dict, list[dict]]:
+    """通常は全worldを収集する。PGではData媒体が担うworld/shopを除く追加fileだけを返す。"""
+    require(not (importing and postgresql), "INVALID_INPUT", "PGの旧形式importは未対応です")
     plain_path(generation)
     world = properties(regular_bytes(generation / "server.properties")).get("level-name", "")
     validate_relative_path(world, "level-name")
     layout = {"schemaVersion": 1, "layoutId": LAYOUT_ID, "roots": {"world": world, "config": "config"},
               "externalRoots": [], "databaseAdapters": [], "rootFiles": sorted(ROOT_FILES),
               "excludedPaths": [world + "/session.lock", "logs", "crash-reports"], "transformVersion": 1}
+    if postgresql:
+        layout.update(schemaVersion=2, layoutId=POSTGRESQL_LAYOUT_ID, databaseAdapters=[POSTGRESQL_ADAPTER])
     from .contracts import validate
     validate("dataLayout", layout)
     allowed_top = {"runtime", "generation.json", "eula.txt", "logs", "crash-reports", "mods", "usercache.json",
                    world.split("/")[0], "config"} | ROOT_FILES
+    if postgresql:
+        allowed_top.add("postgresql.json")
     if importing:
         allowed_top = (allowed_top - {"runtime", "generation.json"}) | {".DS_Store", "resources"}
         metadata = generation / ".DS_Store"
@@ -143,7 +148,7 @@ def collect(generation: Path, *, importing: bool = False) -> tuple[dict, list[di
     paths = [generation / name for name in ROOT_FILES]
     def fail(error):
         raise error
-    for root in (world, "config"):
+    for root in (("config",) if postgresql else (world, "config")):
         directory = generation / root
         plain_path(directory)
         require(directory.is_dir(), "ROOT_MISMATCH", "保存rootがありません")
@@ -151,6 +156,10 @@ def collect(generation: Path, *, importing: bool = False) -> tuple[dict, list[di
             for name in dirs + names:
                 path = Path(parent) / name
                 plain_path(path)
+                if postgresql and path == generation / "config/SushiEricServerMod/shop_data":
+                    require(path.is_dir(), "ROOT_MISMATCH", "PG shopはdirectoryが必要です")
+                    dirs.remove(name)
+                    continue
                 if importing and name == ".DS_Store":
                     require(path.is_file() and path.stat().st_nlink == 1,
                             "UNSUPPORTED_FILE", ".DS_Storeは通常ファイルだけを除外できます")

@@ -2,6 +2,7 @@
 import ctypes
 import os
 from pathlib import Path
+import shutil
 import sys
 import uuid
 
@@ -95,3 +96,17 @@ def mkdir(path: Path) -> None:
     path.mkdir()
     make_private(path, directory=True)
     sync_directory(path.parent)
+
+
+def copy(source: Path, destination: Path) -> None:
+    """通常fileを新規private fileへstreamingコピーし同期する。失敗途中も削除しない。"""
+    plain_path(source)
+    plain_path(destination)
+    require(source.is_file() and source.stat().st_nlink == 1,
+            "UNSUPPORTED_FILE", "独立した通常ファイルだけをコピーできます")
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        make_private(destination, executable=os.name != "nt" and os.access(source, os.X_OK))
+        shutil.copyfileobj(reader, writer)
+        writer.flush()
+        os.fsync(writer.fileno())
+    flush(destination)

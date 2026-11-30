@@ -94,6 +94,8 @@ def run(args):
         classpath = [args.bundle / name for name in adapter["classpath"]]
         selected = [args.java, *classpath, args.bundle / "adapter/PostgresAllocationSession.java",
                     args.bundle / "adapter/PostgresRuntimeCli.java"]
+        if (args.bundle / "adapter/PostgresSnapshotSession.java").exists():
+            selected.append(args.bundle / "adapter/PostgresSnapshotSession.java")
         host_files = {str(p): digest(p.read_bytes()) for p in selected}
     print("固定PG bin/lib/shareと正式Host入力: 照合済み", flush=True)
     vault = root / "vault"
@@ -130,6 +132,7 @@ def run(args):
     process_handle = None
     result_record = {}
     try:
+        resource_check()
         command([binary / "pg_ctl.exe", "-D", data, "-l", root / "cluster.log", "-w", "-t", "30", "start",
                  "-o", "-h 127.0.0.1 -p " + str(args.port) + " -c log_min_error_statement=panic -c log_statement=none"])
         started = True
@@ -265,6 +268,7 @@ def run(args):
             argv = [str(args.java), "-cp", os.pathsep.join(map(str, classpath)), "--source", "21", str(java_source),
                     mode, str(config), str(shop), str(output)]
             if capture:
+                resource_check()
                 version = command([binary / "pg_dump.exe", "--version"]).decode().split()[-1]
                 argv += [release["dataModel"]["coordinate"], release["dataModel"]["sha256"][".jar"], version]
             with (output / "fixture-java.log").open("xb") as diagnostic:
@@ -325,6 +329,11 @@ def run(args):
         print("公開writer正常点→公開SnapshotHost＋実pg_dumpのsnapshot: 成功", flush=True)
         snapshot_hash = (media_fixture / "snapshot.sha256").read_text()
         source_lookup = json.loads((media_fixture / "lookup.json").read_bytes())
+        if args.snapshot_media:
+            from dev_server.postgresql_snapshot_fixture import accept_snapshot
+            accept_snapshot(args, backend, source_lookup, capacity, approval, bootstrap, result_record, resource_check)
+            (root / "acceptance.json").write_bytes(canonical(result_record))
+            return
         failure = json.loads((media_fixture / "failure.json").read_bytes())
         restore_request = dict(request, purpose="RESTORE_EMPTY", operationId=str(uuid.uuid4()), snapshotSha256=snapshot_hash,
             databaseName="allocation_restore", ownerRole="restore_owner", maintenanceRole="restore_maintenance", runtimeRole="restore_game")
@@ -435,5 +444,6 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--prepared-tools", type=Path)
     parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--snapshot-media", action="store_true", help="#54 S2の限定媒体fixtureを実行する")
     parser.add_argument("--restore-adopt", action="store_true", help="S5の限定全体復元fixtureも実行する")
     run(parser.parse_args())

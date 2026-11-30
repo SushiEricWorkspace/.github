@@ -151,6 +151,18 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
             self.manifest["files"].append(dict(path=name, sha256=digest(raw), size=len(raw)))
         return files
 
+    def test_snapshot_completed_point_is_normal_but_pending_and_dirty_are_not(self):
+        self.prepare()
+        self.backend.state["stateRevision"] = 10
+        for phase in ("game_saved", "offline_edited", "maintenance_complete"):
+            self.backend.state["phase"] = dict(type=phase)
+            with self.subTest(phase=phase):
+                self.assertEqual(phase, self.pg.stopped(self.row(), self.destination, time.monotonic()+20)["phase"]["type"])
+        for phase in ("game_dirty", "maintenance_pending", "maintenance", "offline_pending"):
+            self.backend.state["phase"] = dict(type=phase)
+            with self.subTest(phase=phase), self.assertRaises(ContractError):
+                self.pg.stopped(self.row(), self.destination, time.monotonic()+20)
+
     @unittest.skipIf(os.name == "nt", "POSIX世代実行bit専用")
     def test_prepare_preserves_private_jdk_and_native_executable_modes(self):
         files = self.executable_runtime()
