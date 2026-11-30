@@ -20,27 +20,31 @@ public final class PostgresNativeClosure {
         Class<?> identities = Class.forName("io.github.sushiericworkspace.sushiericdatamodel.database.run.WorldProcessIdentities", true, target);
         identities.getMethod("current").invoke(identities.getField("INSTANCE").get(null));
         java.nio.file.Files.getOwner(java.nio.file.Path.of("."), java.nio.file.LinkOption.NOFOLLOW_LINKS);
-        java.nio.file.Files.getFileAttributeView(java.nio.file.Path.of("."),
-            java.nio.file.attribute.AclFileAttributeView.class, java.nio.file.LinkOption.NOFOLLOW_LINKS).getAcl();
         try (var socket = java.nio.channels.SocketChannel.open()) { }
+        if (System.getProperty("os.name").equals("Mac OS X")) {
+            PostgresDarwinClosure.record(target);
+        } else {
+            java.nio.file.Files.getFileAttributeView(java.nio.file.Path.of("."),
+                java.nio.file.attribute.AclFileAttributeView.class, java.nio.file.LinkOption.NOFOLLOW_LINKS).getAcl();
 
-        Class<?> library = Class.forName("com.sun.jna.NativeLibrary", true, target);
-        Object advapi = library.getMethod("getInstance", String.class).invoke(null, "advapi32");
-        Object kernel = library.getMethod("getInstance", String.class).invoke(null, "kernel32");
-        Object security = library.getMethod("getFunction", String.class).invoke(advapi, "GetNamedSecurityInfoW");
-        Object free = library.getMethod("getFunction", String.class).invoke(kernel, "LocalFree");
-        Class<?> reference = Class.forName("com.sun.jna.ptr.PointerByReference", true, target);
-        Object descriptor = reference.getConstructor().newInstance();
-        Object path = Class.forName("com.sun.jna.WString", true, target).getConstructor(String.class)
-            .newInstance(java.nio.file.Path.of(".").toAbsolutePath().normalize().toString());
-        try {
-            int result = (Integer)security.getClass().getMethod("invokeInt", Object[].class)
-                .invoke(security, (Object)new Object[]{path, 1, 5, null, null, null, null, descriptor});
-            if (result != 0) throw new IllegalStateException("独立private rootのACL読取に失敗しました");
-        } finally {
-            Object pointer = reference.getMethod("getValue").invoke(descriptor);
-            if (pointer != null) free.getClass().getMethod("invokePointer", Object[].class)
-                .invoke(free, (Object)new Object[]{pointer});
+            Class<?> library = Class.forName("com.sun.jna.NativeLibrary", true, target);
+            Object advapi = library.getMethod("getInstance", String.class).invoke(null, "advapi32");
+            Object kernel = library.getMethod("getInstance", String.class).invoke(null, "kernel32");
+            Object security = library.getMethod("getFunction", String.class).invoke(advapi, "GetNamedSecurityInfoW");
+            Object free = library.getMethod("getFunction", String.class).invoke(kernel, "LocalFree");
+            Class<?> reference = Class.forName("com.sun.jna.ptr.PointerByReference", true, target);
+            Object descriptor = reference.getConstructor().newInstance();
+            Object path = Class.forName("com.sun.jna.WString", true, target).getConstructor(String.class)
+                .newInstance(java.nio.file.Path.of(".").toAbsolutePath().normalize().toString());
+            try {
+                int result = (Integer)security.getClass().getMethod("invokeInt", Object[].class)
+                    .invoke(security, (Object)new Object[]{path, 1, 5, null, null, null, null, descriptor});
+                if (result != 0) throw new IllegalStateException("独立private rootのACL読取に失敗しました");
+            } finally {
+                Object pointer = reference.getMethod("getValue").invoke(descriptor);
+                if (pointer != null) free.getClass().getMethod("invokePointer", Object[].class)
+                    .invoke(free, (Object)new Object[]{pointer});
+            }
         }
         signal.println("POSTGRES_NATIVE_CLOSURE_READY");
         signal.flush();

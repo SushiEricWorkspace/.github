@@ -40,7 +40,10 @@ def _payload(raw):
 
 
 def freeze_native(freezer, dependencies, platform, machine):
-    """Windows x86-64の固定JARからnativeを収録する。未知platformには適用しない。"""
+    """固定JARのnativeをOS別に収録する。未知platformには適用しない。"""
+    if platform == "Darwin":
+        from .postgresql_darwin import freeze_native as darwin_freeze
+        return darwin_freeze(freezer, dependencies, machine)
     if platform != "Windows":
         return
     _require(machine.lower() in {"amd64", "x86_64"}, "未対応のWindows machineです")
@@ -51,6 +54,8 @@ def freeze_native(freezer, dependencies, platform, machine):
     from pathlib import Path
     helper = freezer.read(Path(__file__).with_name("PostgresNativeClosure.java")).replace(b"\r\n", b"\n")
     freezer.write(HELPER, helper)
+    freezer.write("native/jna/PostgresDarwinClosure.java",
+        freezer.read(Path(__file__).with_name("PostgresDarwinClosure.java")).replace(b"\r\n", b"\n"))
     freezer.write(DESCRIPTOR, canonical(dict(version=1, coordinate=COORDINATE, source=source,
         sourceSha256=digest(raw), resource=RESOURCE, path=NATIVE, sha256=SHA256,
         helper=HELPER, helperSha256=digest(helper))))
@@ -58,6 +63,9 @@ def freeze_native(freezer, dependencies, platform, machine):
 
 def verify_native(root, dependencies, platform, machine):
     """bundle内のJAR/resource/nativeを再照合する。Mの観測値は利用しない。"""
+    if platform == "Darwin":
+        from .postgresql_darwin import verify_native as darwin_verify
+        return darwin_verify(root, dependencies, machine)
     if platform != "Windows":
         return
     _require(machine.lower() in {"amd64", "x86_64"}, "未対応のWindows machineです")
@@ -74,6 +82,9 @@ def verify_native(root, dependencies, platform, machine):
 
 def require_jna(inventory):
     """wireの構文検査後に、固定JNAのFILE証拠を要求する。"""
+    if inventory.get("platform", {}).get("os") == "Darwin":
+        from .postgresql_darwin import require_jna as darwin_jna
+        return darwin_jna(inventory)
     natives = inventory["nativeSources"]
     matches = [item for item in natives
                if item["identity"].get("kind") == "FILE" and item["identity"]["sha256"] == SHA256]
@@ -257,6 +268,10 @@ def _modules(pid):
 
 def observe_closure(root, profiles):
     """Mを起動せず、固定入力だけの独立loader/JNA processの閉包を記録する。"""
+    import sys
+    if sys.platform == "darwin":
+        from .postgresql_darwin import observe_closure as darwin_observe
+        return darwin_observe(root, profiles)
     import ctypes
     import os
     from pathlib import Path
@@ -290,7 +305,8 @@ def observe_closure(root, profiles):
         from .runtime_bundle import _managed_argfile
         compile_args = work / "javac.args"
         compile_args.write_bytes(_managed_argfile(["-proc:none", "-encoding", "UTF-8", "-cp", cp,
-                                                   "-d", str(compiled), str(source)], "utf-8"))
+                                                   "-d", str(compiled), str(source),
+                                                   str(root / "native/jna/PostgresDarwinClosure.java")], "utf-8"))
         subprocess.run([str(java.with_name("javac.exe")), "@" + str(compile_args)],
                        env=env, capture_output=True, timeout=60, check=True)
         auxiliary = work / ".launch"
@@ -349,7 +365,10 @@ def observe_closure(root, profiles):
 
 def expected_native(root, closure):
     """凍結した独立閉包を世代配置先のFILE identityへ結ぶ。Mの実測は参照しない。"""
-    from pathlib import Path
+    if closure.get("platform", {}).get("os") == "Darwin":
+        from .postgresql_darwin import expected_native as darwin_expected
+        return darwin_expected(root, closure)
+    from pathlib import Path, PureWindowsPath
     record = _closure(root, closure)
     result = []
     for item in record["images"]:
@@ -360,7 +379,7 @@ def expected_native(root, closure):
             path = root / item["path"]
         else:
             path = Path(item["path"])
-            _require(path.is_absolute(), "OS閉包の絶対pathが必要です")
+            _require(PureWindowsPath(item["path"]).is_absolute(), "OS閉包の絶対pathが必要です")
         identity = (_image(path, unique_root=_program_data_directory())
                     if item["source"] == "windows-defender" else _image(path))
         _require(identity["sha256"] == item["sha256"], "独立閉包のnative bytesが変わりました")
@@ -383,8 +402,9 @@ def expected_jdk(root):
                 if line.startswith("JAVA_VERSION=")]
     _require(len(versions) == 1 and re.fullmatch(r"21[.][0-9]+[.][0-9]+(?:[.][0-9]+)?", versions[0]),
              "固定JDK releaseの完全versionが不正です")
-    return dict(version=versions[0], home=_key(root / "jdk"),
-                javaSha256=digest(regular_bytes(root / "jdk/bin/java.exe")), releaseSha256=digest(release))
+    darwin = (root / "jdk/bin/java").is_file() and not (root / "jdk/bin/java.exe").exists()
+    return dict(version=versions[0], home=str(root / "jdk") if darwin else _key(root / "jdk"),
+                javaSha256=digest(regular_bytes(root / ("jdk/bin/java" if darwin else "jdk/bin/java.exe"))), releaseSha256=digest(release))
 
 
 def verify_java_runtime(root, inventory):

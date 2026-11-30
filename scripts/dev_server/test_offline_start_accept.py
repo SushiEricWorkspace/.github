@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 import ctypes
 import inspect
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,6 +18,8 @@ ACCEPT = mod_control_transport._Endpoint.accept
 
 class StartAcceptTests(unittest.TestCase):
     def setUp(self):
+        if os.name != "nt":
+            self.skipTest("Windows OVERLAPPED named-pipe受入fixture")
         self.f = preparation.StartupPrepareTests()
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()

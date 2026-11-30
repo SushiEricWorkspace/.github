@@ -13,6 +13,7 @@ from . import offline_process as target
 from . import runtime_process
 from .registry import RegistryError
 
+BOOT_ID = 'boot' if os.name == 'nt' else '00000000-0000-4000-8000-000000000001'
 WORLD = '00000000-0000-4000-8000-000000000001'
 RUN = '00000000-0000-4000-8000-000000000002'
 
@@ -35,7 +36,7 @@ def frame(worker=False):
 
 class Adapter:
     def __init__(self):
-        self.parent = dict(pid=os.getpid(), owner='fixture-owner', startId='parent-start', bootId='boot',
+        self.parent = dict(pid=os.getpid(), owner='fixture-owner', startId='parent-start', bootId=BOOT_ID,
                            cwd='parent', executable='python', commandHash='parent')
         self.processes = []
         self.mismatch = None
@@ -68,7 +69,7 @@ class Process:
         self.group = name
         self.arguments = deepcopy(arguments)
         self.stdio = stdio
-        self.identity = dict(pid=self.pid, startId=str(self.pid), bootId='boot', owner='fixture-owner',
+        self.identity = dict(pid=self.pid, startId=str(self.pid), bootId=BOOT_ID, owner='fixture-owner',
                              cwd=str(cwd.resolve()), executable=str(Path(arguments[0]).resolve()),
                              commandHash=runtime_process.command_hash(arguments))
         if self.adapter.mismatch:
@@ -88,7 +89,7 @@ class Native:
     transport = 'windows-pipe'
     def __init__(self):
         self.host = 'a' * 64
-        self.boot = 'boot'
+        self.boot = BOOT_ID
     def host_boot(self):
         return self.host, self.boot
 

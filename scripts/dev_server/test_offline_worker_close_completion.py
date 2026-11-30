@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from copy import copy
 import importlib.util
 import json
+import os
 from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,6 +14,7 @@ from .registry import RegistryError
 
 
 class CloseAdapterTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows HANDLE/Job元close専用")
     def test_windows_completion_follows_both_original_closes(self):
         actor=SimpleNamespace(handle=901,job=902)
         calls=[]
@@ -21,6 +23,7 @@ class CloseAdapterTests(unittest.TestCase):
             runtime_process.OwnedProcess.close(actor,verify=lambda:calls.append('verify'),observe=lambda:calls.append('observed'))
         self.assertEqual(['verify',901,'verify',902,'observed'],calls)
 
+    @unittest.skipUnless(os.name == "nt", "Windows HANDLE/Job元close専用")
     def test_each_native_failure_has_no_completion(self):
         for first in (True,False):
             with self.subTest(first=first):
@@ -31,6 +34,7 @@ class CloseAdapterTests(unittest.TestCase):
                         runtime_process.OwnedProcess.close(SimpleNamespace(handle=901,job=902),observe=observe)
                 observe.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "Windows HANDLE/Job元close専用")
     def test_second_verification_failure_starts_no_job_close(self):
         verify=Mock(side_effect=[None,OSError('期限又はbinding')]);observe=Mock()
         with patch.object(runtime_process,'_winapi',SimpleNamespace(CloseHandle=Mock())) as native, \
@@ -39,6 +43,7 @@ class CloseAdapterTests(unittest.TestCase):
                 runtime_process.OwnedProcess.close(SimpleNamespace(handle=901,job=902),verify=verify,observe=observe)
         native.CloseHandle.assert_called_once_with(901);kernel.CloseHandle.assert_not_called();observe.assert_not_called()
 
+    @unittest.skipUnless(os.name == "nt", "Windows HANDLE/Job元close専用")
     def test_default_close_keeps_native_order_and_inputs(self):
         calls=[]
         with patch.object(runtime_process,'_winapi',SimpleNamespace(CloseHandle=lambda h:calls.append(h))), \
@@ -71,6 +76,8 @@ class WorkerCloseCompletionTests(unittest.TestCase):
         self.effects=[]
 
     def failed(self,*,native_failure=None,observe=True,hook=None):
+        if os.name != "nt":
+            self.skipTest("Windows HANDLE/Job元close失敗fixture")
         process=self.workers[0].process
         process.handle,process.job=901,902
         original=MethodType(runtime_process.OwnedProcess.close,process)

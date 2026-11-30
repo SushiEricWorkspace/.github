@@ -452,7 +452,7 @@ class ManagedRuntimeIntegrationTests(unittest.TestCase):
         self.endpoint = Mock()
         self.endpoint.close.return_value = True
         self.transport = Mock()
-        self.transport.native.transport = 'windows-pipe'
+        self.transport.native.transport = 'windows-pipe' if os.name == 'nt' else 'macos-unix'
         self.transport.create.side_effect = self.create
         self.endpoint.accept.side_effect = self.accept
         self.channel.receive_frame.side_effect = self.receive
@@ -479,7 +479,7 @@ class ManagedRuntimeIntegrationTests(unittest.TestCase):
             session['thread'].join(5)
 
     def identity(self, native, adapter, pid):
-        return dict(hostHash='1' * 64, bootId='native-boot', pid=pid,
+        return dict(hostHash='1' * 64, bootId=runtime_tests.BOOT_ID, pid=pid,
                     startId='controller-start' if pid == os.getpid() else str(pid))
 
     def create(self, context, raw):

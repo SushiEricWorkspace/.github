@@ -8,7 +8,7 @@ from .build_inputs import canonical, digest, regular_bytes
 from .contracts import ContractError, validate_relative_path
 
 
-MOD_COMMIT = "21c874e7172ff9486a8e472c5c448c8ffeece49d"
+MOD_COMMIT = "2335dc115cdee834a287bf8b6663ff29bdfda14d"
 INPUTS_SHA256 = "8660ee977f3b3b435881f0326942b8fd01aebd93412b9e3fc6760fb08ebb65d2"
 SOURCE_INPUTS = "gradle/postgresql-release-inputs.json"
 BUNDLE_INPUTS = "inputs/postgresql-release-inputs.json"

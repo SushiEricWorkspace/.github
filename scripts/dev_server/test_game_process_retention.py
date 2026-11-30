@@ -18,10 +18,10 @@ class GameProcessTests(unittest.TestCase):
         self.process = SimpleNamespace(pid=10001, group='owned-group', poll=Mock(return_value=0),
                                        members=Mock(return_value=[]), close=Mock())
         self.run = dict(runId='run-a', instanceId='slot-a', generationId='gen-a', artifactId='artifact-a', nonce='nonce-a',
-            identity=dict(pid=10001, startId='start-a', startMillis=1234, bootId='boot-a', cwd='/fixture/world',
+            identity=dict(pid=10001, startId='start-a', startMillis=1234, bootId='00000000-0000-4000-8000-000000000001', cwd='/fixture/world',
                           executable='/fixture/java', commandHash='a' * 64, owner='native-owner'),
             creation=dict(pid=10001, stage='RUNNING', ownerGroup='owned-group'))
-        self.session = dict(context=dict(owner=dict(hostHash='b' * 64, bootId='boot-a', pid=10001, startId='start-a')),
+        self.session = dict(context=dict(owner=dict(hostHash='b' * 64, bootId='00000000-0000-4000-8000-000000000001', pid=10001, startId='start-a')),
                             raw=b'{"fixture":"authenticated descriptor bytes"}')
         self.runtime.processes['run-a'] = self.process
         self.runtime._record = Mock(return_value='next-record')
@@ -172,7 +172,8 @@ def invalid_registration(section, field):
     def test(self):
         value = self.session['context']['owner'] if section == 'owner' else self.run['creation']
         old = value[field]
-        value[field] = old + 1 if type(old) is int else old + '-other'
+        value[field] = ('00000000-0000-4000-8000-000000000002' if field == 'bootId'
+                        else old + 1 if type(old) is int else old + '-other')
         with self.assertRaises(RegistryError): self.runtime._remember_game_process(self.run, self.session)
         self.assertEqual({}, self.runtime.game_processes)
         self.assertIs(self.process, self.runtime.processes['run-a'])

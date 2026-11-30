@@ -1,6 +1,6 @@
 # PG参照・承認profileと秘密slot（S2）
 
-正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `21c874e7172ff9486a8e472c5c448c8ffeece49d`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
+正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `2335dc115cdee834a287bf8b6663ff29bdfda14d`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
 
 ## 非秘密参照
 
@@ -16,7 +16,7 @@ settingsはDataの公開`PostgresOfflineLookupSettings` format 1をそのまま�
 
 PGの`freeze --managed-profile PROFILE`はv2だけを`launch/managed-postgresql-candidate.json`へ保存する。候補は実exportのclasspath・JVM引数・DLI/remapに一致する必要がある。候補なしのfreezeも可能。旧runtimeへv2、PGへv1、旧候補の混入は拒否する。候補収録は承認や起動許可ではない。
 
-固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3で、旧wire1/wire2の入口・承認を流用しない。S4作業中のBOUND/SAVE相関はこの固定vectorを検証する。WindowsのnativeSourcesは固定Modの全module FILE集合を正本とする。S4では後述する固定JNAと独立JDK閉包に承認を結ぶ。M実測から期待配列を生成しない。macOSの実native承認は未対応として通常PG承認入口で拒否する。
+固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3で、旧wire1/wire2の入口・承認を流用しない。S4作業中のBOUND/SAVE相関はこの固定vectorを検証する。WindowsのnativeSourcesは固定Modの全module FILE集合を正本とする。S4では後述する固定JNAと独立JDK閉包に承認を結ぶ。M実測から期待配列を生成しない。Darwin arm64は後述の独立FILE/cache承認を要求し、承認なしでは通常PG入口を拒否する。
 
 ## 作用前受付API
 
@@ -43,7 +43,7 @@ S2は接続注入の受付と秘密slotの保持まで。JDBCの構築・接続�
 
 snapshot由来restore/reset/templateとPGのlaunch_command/旧C/W/Host実行の拒否は維持する。#54媒体と#64の単一H限定entrypoint・認証生成/監督を実装しない。
 
-Windows nativeではACL・親directory・hardlink・保持中の書込み/rename拒否を検証する。macOSのowner/mode/拡張ACL分岐はWindows上のfakeで検証し、macOS実fd/ACL・実認証・実P/Mは未検証として残す。fakeの認証失敗例外は保持資源の解放だけを確認し、実PG認証成功/失敗の代用にしない。
+Windows nativeではACL・親directory・hardlink・保持中の書込み/rename拒否を検証する。macOSではowner/mode/拡張ACLと保持fdを実fixtureでも検証し、実PG認証・実P/Mを別途受け入れる。fakeの認証失敗例外は保持資源の解放だけを確認し、実PG認証成功/失敗の代用にしない。
 
 
 ## S4作業中のWindows固定native
@@ -66,7 +66,7 @@ Windows freezeはDLL・JDK・独立観測helper sourceを収録し、native観�
 
 観測sourceは固定JDK、固定JNA、実System32、限定WinSxSと下記Defender platformに限定する。分類不能moduleはunapprovedへpath/理由だけを記録し、承認画像には含めない。外部FILEをOS sourceと宣言する入力は拒否する。世代配置後に `expected_native(bundle, nativeClosure)` で各FILEを親handleと共に読み、固定bytesと配置先volume/file IDから期待集合を構成する。独立承認itemのnativeSourcesはこの集合と完全一致する必要がある。JNAというID名だけでは承認しない。閉包外の旧SQLite nativeも期待集合・実測双方で拒否する。
 
-画像FILEのOS依存には複数hardlinkがあるため、その読取だけは既存transportのmetadata検査にimage modeを使う。秘密・control fileの単一link/DACL条件は維持する。macOSの実PG native承認は未対応である。
+画像FILEのOS依存には複数hardlinkがあるため、その読取だけは既存transportのmetadata検査にimage modeを使う。秘密・control fileの単一link/DACL条件は維持する。Darwin arm64の承認は下記の独立FILE/cache経路を使う。
 
 ## S4のGameTest設定slot
 
@@ -95,7 +95,7 @@ Java builtinの独立期待値は正式bundleのjdk/release由来完全version�
 
 ## wire3 native許可リストとDefender出典
 
-wire3のPRE_ADMISSION・BOUNDのnativeSourcesは各々非空で、独立expectedEvidence.nativeSourcesの部分集合を要求する。id/origin/identityの全fieldが一致し、両側のid重複は拒否する。期待集合の余剰と両checkpoint間のnative集合の増減だけを許し、他fieldとPRE/BOUNDの不変は完全一致を維持する。wire2は従来の完全一致である。Darwin vectorのpure照合は実起動承認ではなく、DarwinのPG native実承認は引き続き拒否する。
+wire3のPRE_ADMISSION・BOUNDのnativeSourcesは各々非空で、独立expectedEvidence.nativeSourcesの部分集合を要求する。id/origin/identityの全fieldが一致し、両側のid重複は拒否する。期待集合の余剰と両checkpoint間のnative集合の増減だけを許し、他fieldとPRE/BOUNDの不変は完全一致を維持する。wire2は従来の完全一致である。Darwin vectorのpure照合は実起動承認ではない。実起動には下記の独立native承認を要求する。
 
 DefenderはSHGetKnownFolderPath(FOLDERID_ProgramData)の実root直下Microsoft/Windows Defender/Platform/<単一version directory>/の直下通常FILEだけをwindows-defender出典として許す。reparse・複数hardlink・ProgramDataと別volume・下位directory・他製品を拒否し、個別path/SHA-256/volume/FILE identityを承認itemのartifact/manifest hashへ結ぶ。更新でpath/hash/FILEが変われば再承認が必要で、自動追随しない。System32条件は緩めず、Windhawk等の出典外moduleは承認しない。
 
@@ -105,3 +105,32 @@ DefenderはSHGetKnownFolderPath(FOLDERID_ProgramData)の実root直下Microsoft/W
 
 
 PG管理停止はSTOP_BLOCK受信後600秒を上限とし、固定Modの前置境界240秒・保存finish240秒と終了確認の余裕を含める。呼出元のtimeoutSecondsやGame退出の元期限が短ければ、その期限を上限とする。起動待ちは300秒であり、Mod起動の共有240秒にJVM前処理の余裕を含める。期限超過を正常停止として扱わない。
+
+## Darwin arm64の独立native承認
+
+固定Modは2335dc115cdee834a287bf8b6663ff29bdfda14dを使う。固定JNA 5.17.0の
+com/sun/jna/darwin-aarch64/libjnidispatch.jnilibをnative/jna/darwin-aarch64へ収録し、
+SHA-256 70c9af22ba3ce12128881b4654422ce69a6f96fc238333731cf718601b536245と元JARを照合する。
+PG候補はjna.boot.library.path=runtime/native/jna/darwin-aarch64、jna.nosys=true、
+jna.noclasspath=trueを必須とする。JNAの探索順は[固定版の公式実装](https://github.com/java-native-access/jna/blob/5.17.0/src/com/sun/jna/Native.java)に基づく。
+java.io.tmpdirは同runのprivateTmpを維持し、そこからのnative再展開を許可しない。
+
+Mを呼ばない固定Main前処理の独立probeを使い、自己dyldの集合を二時点で照合する。
+観測されたFILEは正式bundleの固定JDK/JNAだけを承認し、SHA-256と配置先のvolume/inodeへ結ぶ。
+親fdを保持してNOFOLLOWで読み、読取後にも各path・保持fdの一致を確認する。
+OS依存はOS_CACHE_IMAGEだけとし、実OSのcache UUID・path別image UUID・osBuildを再照合する。
+cache索引の取得は[Appleのdyld API宣言](https://github.com/apple-oss-distributions/dyld/blob/main/include/mach-o/dyld_priv.h)に基づく限定helperで行う。
+索引全体は照合用であり、独立probeで観測されなかったimageを期待集合へ追加しない。
+出典外moduleはunapprovedへ記録するだけで、Mが読めばwire3部分集合違反で拒否する。
+
+閉包・承認はWindowsと同じartifact/manifest hashとP寿命に束縛する。Mの実測配列は入力しない。
+DarwinのFILEとOS_CACHE_IMAGEを混同せず、cache UUID・image UUID・osBuild又はFILEが変われば再承認が必要になる。
+source/native承認の成功と、実M/PGによる起動・保存・停止・復元の実受入は別に記録する。
+Macは既設Python3.12/JDK21/SDKを使い、task専用tmp・Gradle homeで6GiB/30GiBを丸めず比較する。
+Darwinの完全envは、固定JDKの独立起動でOS由来の非秘密キーも観測し、承認profileへ値を固定する。今回の__CF_USER_TEXT_ENCODINGは独立起動と明示設定後の再起動で一致を確認する。M実測や親processの全envは継承しない。
+
+Unix endpointは既存の固定管理root配下とし、103byteの上限を緩めない。
+長いsource worktreeとは別に、運用者が確定した短い管理rootを使う。symlinkや任意endpointへの差替えで回避しない。
+
+DarwinのPG世代コピーは、固定bundleの所有者実行bitをJDK/native helperに保持し、実行fileを0700、その他を0600にする。権限設定の失敗では世代を公開せず、割当と予約を保持する。
+macOS arm64・26B131では、通常MのNEW_GAME準備・2回の起動/正常保存/停止、live writer/dirty拒否、実SQL/ACLと独立native集合の照合を受け入れた。RESTORE_EMPTYは既存S5と同じ限定媒体fixtureで検証し、その認証contextが合成である点は変わらない。

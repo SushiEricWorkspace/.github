@@ -113,7 +113,8 @@ class SyncCompletionTests(unittest.TestCase):
                 late.append(True)
             local_ipc.require_private(path, **options)
 
-        with self.case.case.no_terminal_write(), patch.object(offline_control.os, 'fsync', side_effect=synced), \
+        with self.case.case.no_terminal_write(), patch.object(offline_control, 'sys', SimpleNamespace(platform='win32')), \
+                patch.object(offline_control.os, 'fsync', side_effect=synced), \
                 patch.object(offline_control, 'require_private', side_effect=private):
             with self.assertRaises(RegistryError) as expired:
                 self.case.recover()
@@ -168,7 +169,7 @@ class SyncCompletionTests(unittest.TestCase):
     def test_mac_full_sync_exception_stays_unknown(self):
         full = Mock(side_effect=OSError('完全同期不明'))
         with self.case.case.no_terminal_write(), patch.object(offline_control, 'sys', SimpleNamespace(platform='darwin')), \
-                patch.dict(sys.modules, {'fcntl': SimpleNamespace(fcntl=full, F_FULLFSYNC=51)}):
+                patch.dict(sys.modules, {'fcntl': SimpleNamespace(**(vars(sys.modules.get("fcntl", SimpleNamespace())) | dict(fcntl=full, F_FULLFSYNC=51)))}):
             with self.assertRaises(OSError):
                 self.case.recover()
             with self.assertRaises(RegistryError):
@@ -180,7 +181,7 @@ class SyncCompletionTests(unittest.TestCase):
     def test_mac_full_sync_completion_is_not_repeated(self):
         full = Mock()
         with patch.object(offline_control, 'sys', SimpleNamespace(platform='darwin')), \
-                patch.dict(sys.modules, {'fcntl': SimpleNamespace(fcntl=full, F_FULLFSYNC=51)}):
+                patch.dict(sys.modules, {'fcntl': SimpleNamespace(**(vars(sys.modules.get("fcntl", SimpleNamespace())) | dict(fcntl=full, F_FULLFSYNC=51)))}):
             self.completed_failure()
             full.assert_called_once_with(self.frame[7], 51)
             full.side_effect = AssertionError('完全同期の再実行禁止')

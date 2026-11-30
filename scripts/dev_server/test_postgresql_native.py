@@ -274,7 +274,7 @@ class NativeApprovalTests(unittest.TestCase):
                 with self.subTest(path=wrong), self.assertRaises(ContractError):
                     native._defender_image(wrong)
 
-    def test_darwin_runtime_approval_stays_unsupported(self):
+    def test_darwin_unknown_machine_is_rejected(self):
         closure = deepcopy(self.closure)
         closure["platform"]["os"] = "Darwin"
         with self.assertRaisesRegex(ContractError, "OS"):
@@ -283,7 +283,9 @@ class NativeApprovalTests(unittest.TestCase):
 
 class NativeProvenanceTests(unittest.TestCase):
     def test_external_injected_image_cannot_become_an_expected_source(self):
-        with patch("dev_server.postgresql_native._image") as read:
+        with patch("dev_server.postgresql_native._image") as read, \
+             patch.object(native, "_windows_directory", return_value=Path("c:/windows")), \
+             patch.object(native, "_program_data_directory", return_value=Path("c:/programdata")):
             for path in ("c:/program files/vendor/injected.dll", "c:/temp/unapproved/native.dll",
                          "c:/bundle/foreign/native.dll"):
                 with self.subTest(path=path), self.assertRaises(ContractError):

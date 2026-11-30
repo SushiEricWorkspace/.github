@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import time
 import unittest
@@ -24,7 +25,7 @@ class RuntimeBackend(allocation_fixture.FakeBackend):
         self.test = test
         self.artifact_id = test.request["artifactId"]
         self.connection_reference = "fixture"
-        _, settings = settings_fixture()
+        _, settings = settings_fixture("Windows" if os.name == "nt" else "Darwin")
         connection = dict(settings["connection"], role=test.request["maintenanceRole"])
         self.profiles = dict(maintenance=dict(connection=connection))
         self.game = dict(connection=dict(connection, role=test.request["runtimeRole"]),
@@ -136,6 +137,42 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
         with self.registry.transaction(read_only=True) as connection:
             return {r["reference"] for r in connection.execute("SELECT reference FROM reservations WHERE operation=?",
                 (self.request["operationId"],))}
+
+    def executable_runtime(self):
+        bundle = self.root / "artifacts" / self.manifest["artifactId"]
+        files = [("jdk/bin/java", b"fixed-java", 0o755),
+                 ("native/jna/darwin-cache", b"fixed-cache", 0o700),
+                 ("launch/input.cfg", b"fixed-input", 0o644)]
+        for name, raw, mode in files:
+            path = bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            path.chmod(mode)
+            self.manifest["files"].append(dict(path=name, sha256=digest(raw), size=len(raw)))
+        return files
+
+    @unittest.skipIf(os.name == "nt", "POSIX世代実行bit専用")
+    def test_prepare_preserves_private_jdk_and_native_executable_modes(self):
+        files = self.executable_runtime()
+        self.assertTrue(self.prepare()["prepared"])
+        for name, raw, mode in files:
+            path = self.destination / "runtime" / name
+            self.assertEqual(raw, path.read_bytes())
+            self.assertEqual(0o700 if mode & 0o100 else 0o600, path.stat().st_mode & 0o777)
+            self.assertEqual(1, path.stat().st_nlink)
+
+    @unittest.skipIf(os.name == "nt", "POSIX世代実行bit専用")
+    def test_executable_mode_failure_keeps_allocation_and_unpublished_generation(self):
+        self.executable_runtime()
+        before = self.references()
+        with patch("dev_server.postgresql_runtime.make_private", side_effect=OSError("実行bit設定失敗")):
+            with self.assertRaisesRegex(OSError, "実行bit設定失敗"):
+                self.prepare()
+        self.assertEqual("RECOVERY_REQUIRED", self.row()["state"])
+        self.assertEqual("RECOVERY_REQUIRED", self.operation()["status"])
+        self.assertEqual(before, self.references())
+        self.assertTrue((self.destination / "runtime/jdk/bin/java").is_file())
+        self.assertFalse((self.destination.parent.parent / "active.json").exists())
 
     def test_adopted_restore_receipt_prepares_and_admits_initial_saved_state(self):
         journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
@@ -404,7 +441,7 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
         self.prepare()
         self.run = "run-pg-fixture"
         self.start_token = dict(self.token, expectedGeneration=self.generation)
-        context = {k:deepcopy(v) for k,v in vectors()["contexts"]["Windows"].items()
+        context = {k:deepcopy(v) for k,v in vectors()["contexts"]["Windows" if os.name == "nt" else "Darwin"].items()
                    if k in {"descriptorJson", "owner", "management", "expectedEvidence"}}
         descriptor = json.loads(context["descriptorJson"])
         settings = json.loads((self.destination / "postgresql.json").read_bytes())
@@ -412,11 +449,15 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
             epoch=self.token["epoch"], generationId=self.generation, runtimeRunId=self.run, startNonce="nonce-pg-fixture",
             artifactId="a" * 64, runtimeManifestHash="c" * 64, worldRoot=self.request["worldRoot"],
             shopDirectory=settings["shop"]["root"], database=settings["binding"], postgresSettingsSha256=digest(canonical(settings)))
+        if os.name != "nt":
+            descriptor["endpoint"] = dict(transport="macos-unix",
+                address=str(self.root/"manager/control"/self.run/"mod-control.sock"))
         context["descriptorJson"] = canonical(descriptor).decode()
         context["management"].update(leaseId=descriptor["leaseId"], epoch=descriptor["epoch"],
                                      generation=descriptor["generationId"], controller=descriptor["controller"])
-        from .postgresql_native import SHA256
-        context["expectedEvidence"]["nativeSources"][0]["identity"]["sha256"] = SHA256
+        if os.name == "nt":
+            from .postgresql_native import SHA256
+            context["expectedEvidence"]["nativeSources"][0]["identity"]["sha256"] = SHA256
         fingerprint = digest(canonical(dict(command="start", payload=self.start_token)))
         with self.registry.transaction() as connection:
             connection.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",

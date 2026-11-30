@@ -5,13 +5,14 @@ from contextlib import contextmanager
 from pathlib import Path
 import json
 import math
+import os
 import time
 
 from .build_inputs import canonical, digest, regular_bytes
 from .contracts import POSTGRESQL_LAYOUT_ID
 from .postgresql_allocation import allocation_request
 from .postgresql_capacity import verify_capacity
-from .local_ipc import plain_path
+from .local_ipc import make_private, plain_path
 from .postgresql_context import approve_settings, canonical_uuid, require, validate_libpq_request
 from .registry import fields
 from .runtime_bundle import verify_bundle, _files
@@ -172,6 +173,9 @@ class PostgresqlRuntime:
                     raw = regular_bytes(bundle / item["path"])
                     require(digest(raw) == item["sha256"], "runtimeコピー元が変更されました")
                     self.registry.generation._write_tree(generation, "runtime/" + item["path"], raw)
+                    if os.name != "nt" and (bundle / item["path"]).stat().st_mode & 0o100:
+                        make_private(generation / "runtime" / item["path"], executable=True)
+                        storage.flush(generation / "runtime" / item["path"])
                 for name in ("runtime.json", "COMPLETE"):
                     self.registry.generation._write_tree(generation, "runtime/" + name, regular_bytes(bundle / name))
                 declaration = next(d for d in self.registry.inventory["instances"] if d["instanceId"] == old["id"])

@@ -1,6 +1,7 @@
 """S5専用の全体archive/実PG受入。#54の汎用媒体CLIではない。"""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +22,7 @@ def _guarded_restore_tool(backend, request, argv, deadline, stdout, stderr):
     """媒体toolの全寿命でRestore本人の失効を監督する。自己tool以外は停止しない。"""
     backend.check_session(request)
     process = subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,
-        env=backend._environment(backend.profiles["maintenance"]),creationflags=subprocess.CREATE_NO_WINDOW)
+        env=backend._environment(backend.profiles["maintenance"]),creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     try:
         while process.poll() is None:
             backend.check_session(request)
@@ -52,8 +53,8 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
     def run_restore_tool(b, req, limit):
         archive_check()
         b._verify_files()
-        tool=Path(b.tools["directory"])/"pg_restore.exe"
-        assert "pg_restore.exe" in b.tools["files"]
+        tool=Path(b.tools["directory"])/("pg_restore.exe" if os.name == "nt" else "pg_restore")
+        assert tool.name in b.tools["files"]
         conn=b.profiles["maintenance"]["connection"]
         argv=[str(tool),"--no-password","--no-owner","--no-privileges","--no-tablespaces","--exit-on-error",
               "--single-transaction","--host="+conn["host"],"--port="+conn["port"],
@@ -133,7 +134,7 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
     # 認証contextは限定合成fixture。起動gate・Registry正本・SQLは製品実装を使う。
     from .test_postgresql_context import vectors
     from .mod_control_startup import _Startup
-    context={k:deepcopy(v) for k,v in vectors()["contexts"]["Windows"].items()
+    context={k:deepcopy(v) for k,v in vectors()["contexts"]["Windows" if os.name == "nt" else "Darwin"].items()
              if k in {"descriptorJson","owner","management","expectedEvidence"}}
     lookup=json.loads((generation/"postgresql.json").read_bytes())
     descriptor=json.loads(context["descriptorJson"])
@@ -143,11 +144,15 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
         generationId=request["target"]["generation"],runtimeRunId=run,startNonce="s5-gate-nonce",artifactId=backend.artifact_id,
         runtimeManifestHash=digest((generation/"runtime/runtime.json").read_bytes()),worldRoot=request["worldRoot"],
         shopDirectory=lookup["shop"]["root"],database=lookup["binding"],postgresSettingsSha256=digest(canonical(lookup)))
+    if os.name != "nt":
+        descriptor["endpoint"] = dict(transport="macos-unix",
+            address=str(registry.root/"manager/control"/run/"mod-control.sock"))
     context["descriptorJson"]=canonical(descriptor).decode()
     context["management"].update(leaseId=descriptor["leaseId"],epoch=descriptor["epoch"],
         generation=descriptor["generationId"],controller=descriptor["controller"])
-    from .postgresql_native import SHA256
-    context["expectedEvidence"]["nativeSources"][0]["identity"]["sha256"]=SHA256
+    if os.name == "nt":
+        from .postgresql_native import SHA256
+        context["expectedEvidence"]["nativeSources"][0]["identity"]["sha256"]=SHA256
     fingerprint=digest(canonical(dict(command="start",payload=start_token)))
     with registry.transaction() as c:
         c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",(op,fingerprint,"start",token["instanceId"],"PENDING","{}"))
@@ -164,7 +169,7 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
     result["restoredStartConnect"]=True
     source=Path(__file__).with_name("PostgresRestoreWriterFixture.java")
     writer=subprocess.run([str(backend.java),"-cp",__import__("os").pathsep.join(map(str,classpath)),"--source","21",str(source),
-        str(generation/"postgresql.json")],capture_output=True,env=child_environment(backend.java.parent),timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
+        str(generation/"postgresql.json")],capture_output=True,env=child_environment(backend.java.parent),timeout=60,creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     assert writer.returncode==0,"採用後の公開writer開始/正常保存が失敗しました"
     saved=json.loads(writer.stdout);assert saved["binding"]==lookup["binding"] and saved["phase"]["type"]=="game_saved"
     with registry.transaction() as c:

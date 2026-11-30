@@ -79,11 +79,16 @@ class PostgresqlBundleTests(unittest.TestCase):
             argfile = Path(next(arg[1:] for arg in profile["jvmArgs"] if arg.startswith("@")))
             argfile.write_text("-classpath\n" + json.dumps(os.pathsep.join(profile["classpath"])) + "\n", encoding="utf-8")
         from .postgresql_native import COORDINATE, RESOURCE
+        from . import postgresql_darwin
         from zipfile import ZipFile
         self.native_bytes = b"fixed synthetic JNA native"
         jna = self.fixture.root / "mutable-cache/jna-5.17.0.jar"
         with ZipFile(jna, "w") as archive:
             archive.writestr(RESOURCE, self.native_bytes)
+            archive.writestr(postgresql_darwin.RESOURCE, self.native_bytes)
+        native_hash = patch("dev_server.postgresql_darwin.SHA256", digest(self.native_bytes))
+        native_hash.start()
+        self.addCleanup(native_hash.stop)
         self.fixture.recipe["artifacts"].append(dict(coordinate=COORDINATE, path=str(jna)))
         self.fixture.recipe["dependencyInputs"].append(dict(path=str(jna), sha256=digest(jna.read_bytes())))
         mock = patch("dev_server.postgresql_native.SHA256", digest(self.native_bytes))
@@ -153,9 +158,11 @@ class PostgresqlBundleTests(unittest.TestCase):
                               for value in profile["jvmArgs"]]
         profile["jvmArgs"].remove("-Dorg.sqlite.tmpdir=${privateTmp}")
         profile["jvmArgs"].append("-Dsushieric.postgresql.settings=${postgresSettings}")
-        if profile["platform"] == "Windows":
+        if profile["platform"] == "Darwin":
+            from .postgresql_darwin import JVM_ARGS
+        else:
             from .postgresql_native import JVM_ARGS
-            profile["jvmArgs"].extend(JVM_ARGS)
+        profile["jvmArgs"].extend(JVM_ARGS)
         path.write_bytes(canonical(profile))
         bundle = self.fixture.freeze_managed(path)
         self.assertEqual(path.read_bytes(), (bundle / "launch/managed-postgresql-candidate.json").read_bytes())
@@ -759,7 +766,10 @@ class PostgresqlBundleTests(unittest.TestCase):
         argv = ["build-dev-runtime.py", "freeze", "--task-root", str(task), "--owner", "owner",
                 "--store", str(store), "--prepared-id", build_id]
         exported = []
+        run = subprocess.run
         def export(command, **kwargs):
+            if command[:2] == ["/usr/bin/xcrun", "clang"]:
+                return run(command, **kwargs)
             self.assertNotIn("--managed-profile", command)
             exported.append(freeze(self.fixture.recipe_path, self.fixture.lock, store))
         with patch.object(builder, "__file__", str(github / "scripts/build-dev-runtime.py")), \
