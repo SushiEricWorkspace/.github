@@ -4,6 +4,9 @@
 事前の貸出は[監督ガイド](supervisor-guide.md)、起動・正常停止は[runtime制御ガイド](runtime-control-guide.md)、
 Managerの終了は[writerガイド](writer-guide.md)を参照してください。Python 3.12を使用します。
 
+PostgreSQL layout v2の採取/検証は[PG媒体ガイド](postgresql-snapshot-guide.md)の独立登録と媒体版を使います。
+以下は旧file-only layoutの手順です。PGの復元/reset/candidate/templateは後続媒体スライスまで拒否します。
+
 ## 作成と検証
 
 正常停止済みの同じlease/epoch/generationを指定します。`LEASED_STOPPED`、停止要求・応答・保存成功、

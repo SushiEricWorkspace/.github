@@ -88,6 +88,23 @@ class AllocationTests(RegistryFixture, unittest.TestCase):
             row = connection.execute("SELECT * FROM instances WHERE id='persistent-01'").fetchone()
             return operation, reservations, row
 
+    def test_snapshot_capacity_purpose_cannot_allocate_database(self):
+        from .postgresql_capacity import validate_operation
+        self.request.update(purpose="SNAPSHOT", snapshotSha256=None)
+        raw = canonical(self.request)
+        metadata = {k: self.request[k] for k in ("purpose", "operationId", "target", "snapshotSha256")}
+        metadata["requestSha256"] = digest(raw)
+        validate_operation(metadata)
+        with self.assertRaisesRegex(ContractError, "DB割当の用途"):
+            with self.allocate(): self.fail("採取用途でDBを割当しました")
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.backend.calls)
+        operation, reservations, row = self.recorded()
+        self.assertIsNone(operation)
+        self.assertFalse(reservations)
+        self.assertEqual(0, row["pending"])
+        self.assertFalse((self.root / "manager/operations" / ("pg-" + self.request["operationId"])).exists())
+
     def test_new_game_immutable_receipt_and_no_active_switch_or_reexecution(self):
         with self.allocate() as receipt:
             self.assertTrue(self.backend.active)

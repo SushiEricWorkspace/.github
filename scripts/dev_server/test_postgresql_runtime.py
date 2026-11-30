@@ -151,6 +151,18 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
             self.manifest["files"].append(dict(path=name, sha256=digest(raw), size=len(raw)))
         return files
 
+    def test_snapshot_completed_point_is_normal_but_pending_and_dirty_are_not(self):
+        self.prepare()
+        self.backend.state["stateRevision"] = 10
+        for phase in ("game_saved", "offline_edited", "maintenance_complete"):
+            self.backend.state["phase"] = dict(type=phase)
+            with self.subTest(phase=phase):
+                self.assertEqual(phase, self.pg.stopped(self.row(), self.destination, time.monotonic()+20)["phase"]["type"])
+        for phase in ("game_dirty", "maintenance_pending", "maintenance", "offline_pending"):
+            self.backend.state["phase"] = dict(type=phase)
+            with self.subTest(phase=phase), self.assertRaises(ContractError):
+                self.pg.stopped(self.row(), self.destination, time.monotonic()+20)
+
     @unittest.skipIf(os.name == "nt", "POSIX世代実行bit専用")
     def test_prepare_preserves_private_jdk_and_native_executable_modes(self):
         files = self.executable_runtime()
@@ -174,7 +186,55 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
         self.assertTrue((self.destination / "runtime/jdk/bin/java").is_file())
         self.assertFalse((self.destination.parent.parent / "active.json").exists())
 
-    def test_adopted_restore_receipt_prepares_and_admits_initial_saved_state(self):
+    def test_restore_prepare_preserves_portable_seed_and_replaces_only_registered_active(self):
+        self.adopted_restore_fixture()
+        active = self.destination.parent.parent / "active.json"
+        old = self.destination.parent / "old-generation"
+        old.mkdir()
+        (old / "retained").write_bytes(b"old-world")
+        active.write_bytes(canonical(dict(version=1, generationId="old-generation", artifactId="a"*64)))
+        old_raw = active.read_bytes()
+        with self.registry.transaction() as c:
+            c.execute("UPDATE instances SET generation='old-generation',artifact=?,run_id='old-run',runtime_proof='old-proof',clean_proof='old-clean' WHERE id='persistent-01'", ("a"*64,))
+        self.token["expectedGeneration"] = self.payload["expectedGeneration"] = "old-generation"
+        journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
+        receipt = json.loads((journal / "adopted-receipt.json").read_bytes())
+        receipt["token"] = deepcopy(self.token)
+        raw = canonical(receipt)
+        (journal / "adopted-receipt.json").write_bytes(raw)
+        with self.registry.transaction() as c:
+            row = c.execute("SELECT response FROM runtime_operations WHERE id=?", (self.request["operationId"],)).fetchone()
+            response = json.loads(row["response"]); response["receiptSha256"] = digest(raw)
+            fingerprint = digest(canonical(dict(requestSha256=digest((journal / "request.json").read_bytes()),
+                token=self.token, capacityConfirmationSha256=receipt["capacityConfirmationSha256"])))
+            c.execute("UPDATE runtime_operations SET response=?,fingerprint=? WHERE id=?", (json.dumps(response), fingerprint, self.request["operationId"]))
+        with patch.object(self.registry.runtime, "_active_generation", return_value=old):
+            result = self.pg.prepare(self.payload, self.prepare_id, initial_data={
+                "server.properties": b"level-name=world\nlevel-seed=123\nmotd=restored\n", "ops.json": b"[]"})
+        self.assertTrue(result["prepared"])
+        self.assertNotEqual(old_raw, active.read_bytes())
+        self.assertEqual(b"old-world", (old / "retained").read_bytes())
+        self.assertIn(b"level-seed=123", (self.destination / "server.properties").read_bytes())
+        self.assertEqual(b"[]", (self.destination / "ops.json").read_bytes())
+        for field in ("run_id", "runtime_proof", "clean_proof"): self.assertIsNone(self.row()[field])
+
+    def test_restore_prepare_requires_leased_stopped_even_with_adopted_receipt(self):
+        self.adopted_restore_fixture()
+        with self.registry.transaction() as c:
+            c.execute("UPDATE instances SET state='READY' WHERE id='persistent-01'")
+        with self.assertRaisesRegex(ContractError, "停止済み"):
+            self.pg.prepare(self.payload, self.prepare_id, initial_data={})
+        self.assertIsNone(self.operation())
+        self.assertFalse((self.destination / "runtime").exists())
+
+    def test_restore_prepare_respects_shorter_parent_deadline_before_io(self):
+        self.adopted_restore_fixture()
+        with self.assertRaises(ContractError):
+            self.pg.prepare(self.payload, self.prepare_id, initial_data={}, deadline=time.monotonic()-1)
+        self.assertFalse((self.destination / "runtime").exists())
+        self.assertIsNone(self.operation())
+
+    def adopted_restore_fixture(self):
         journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
         receipt = json.loads((journal / "receipt.json").read_bytes())
         self.request.update(purpose="RESTORE_EMPTY", snapshotSha256="b"*64)
@@ -197,6 +257,8 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
                 (fingerprint,json.dumps(dict(receiptSha256=digest(adopted),journal=str(journal),receiptFile="adopted-receipt.json")),self.request["operationId"]))
         shop = self.destination / "config/SushiEricServerMod/shop_data"
         shop.mkdir(parents=True)
+    def test_adopted_restore_receipt_prepares_and_admits_initial_saved_state(self):
+        self.adopted_restore_fixture()
         self.assertTrue(self.prepare()["prepared"])
         self.assertEqual("game_saved",self.pg.stopped(self.row(),self.destination,time.monotonic()+20)["phase"]["type"])
         self.assertEqual({"pg-database:fixture_cluster:fixture_db"},self.references())

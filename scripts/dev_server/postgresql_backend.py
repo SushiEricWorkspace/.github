@@ -31,6 +31,18 @@ def child_environment(binary):
     return env
 
 
+def runtime_grants(role):
+    """固定Data schemaの通常writer権限。CONNECTとowner所属は含めない。"""
+    return f'''GRANT USAGE ON SCHEMA public TO "{role}";
+              GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{role}";
+              GRANT UPDATE ON database_identity TO "{role}";
+              GRANT SELECT,INSERT,UPDATE ON money_accounts,transactions,shop_stocks TO "{role}";
+              GRANT INSERT ON players,transaction_players,money_entries,shop_products,shop_trades,stock_changes,trade_deliveries TO "{role}";
+              GRANT INSERT,DELETE ON account_reservations,stock_reservations TO "{role}";
+              GRANT INSERT,UPDATE,DELETE ON placed_blocks TO "{role}";
+              GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO "{role}";'''
+
+
 class PostgresqlBackend:
     """constructorの設定は運用者の独立承認。要求から接続・tool・秘密slotを変更しない。"""
 
@@ -81,6 +93,7 @@ class PostgresqlBackend:
         classpath = [bundle / name for name in adapter["classpath"]]
         selected = {str(java), str(source), *map(str, classpath)}
         selected.add(str(bundle / "adapter/PostgresRuntimeCli.java"))
+        selected.add(str(bundle / "adapter/PostgresSnapshotSession.java"))
         hashes = {str(bundle / entry["path"]): entry["sha256"] for entry in runtime["files"]
                   if str(bundle / entry["path"]) in selected}
         return cls(artifact_id=runtime["artifactId"], java=java, classpath=classpath, host_files=hashes,
@@ -327,17 +340,7 @@ class PostgresqlBackend:
         storage.write(journal / "prepared.json", canonical(prepared))
         owner, maintenance, runtime, db = (request[name] for name in ("ownerRole", "maintenanceRole", "runtimeRole", "databaseName"))
         # 初期化actorをruntime相当へ縮小する。ゲームroleのCONNECTは開けない。
-        grants = []
-        for role in (maintenance, runtime):
-            grants.append(f'''GRANT USAGE ON SCHEMA public TO "{role}";
-              GRANT SELECT ON ALL TABLES IN SCHEMA public TO "{role}";
-              GRANT UPDATE ON database_identity TO "{role}";
-              GRANT SELECT,INSERT,UPDATE ON money_accounts,transactions,shop_stocks TO "{role}";
-              GRANT INSERT ON players,transaction_players,money_entries,shop_products,shop_trades,stock_changes,trade_deliveries TO "{role}";
-              GRANT INSERT,DELETE ON account_reservations,stock_reservations TO "{role}";
-              GRANT INSERT,UPDATE,DELETE ON placed_blocks TO "{role}";
-              GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO "{role}";''')
-        self._sql("maintenance", f'SET ROLE "{owner}";' + "\n".join(grants), deadline=deadline)
+        self._sql("maintenance", f'SET ROLE "{owner}";' + "\n".join(runtime_grants(role) for role in (maintenance, runtime)), deadline=deadline)
         self._sql("admin", f'REVOKE "{owner}" FROM "{maintenance}";', deadline=deadline)
         initialized = self._host(settings, dict(type="initialize", receipt=prepared), operation=request["operationId"],
                                  phase="initialize", deadline=deadline)

@@ -28,6 +28,13 @@ class GenerationControl:
     """instance/deployment OS lock内で実行する。コピー・OS照合中はDB lockを保持しない。"""
     def __init__(self, registry):
         self.registry = registry
+        self.postgresql_restore = {}
+
+    def configure_postgresql_restore(self, instance_id, backend, game_profile, **approval):
+        """RESTORE_EMPTYの媒体・用途別割当・game profileをPの独立入力として束縛する。"""
+        from .postgresql_media_restore import PostgresqlMediaRestore
+        identifier(instance_id, "instanceId")
+        self.postgresql_restore[instance_id] = PostgresqlMediaRestore(self, backend, game_profile, **approval)
 
     def _row(self, payload, *, recovery=False, observe_stop=False):
         with self.registry.transaction(read_only=True) as connection:
@@ -131,6 +138,9 @@ class GenerationControl:
             require(not row["run_id"], "STALE_OPERATION", "起動後に古い世代切替を再適用しません")
             self.registry.runtime._active_generation(row)
             return dict(json.loads(cached["response"]), replayed=True, dryRun=dry_run)
+        if command == "restore" and payload["instanceId"] in self.postgresql_restore:
+            identifier(payload["snapshotId"], "snapshotId")
+            return self.postgresql_restore[payload["instanceId"]].execute(payload, operation_id, fingerprint, dry_run=dry_run)
         if command == "import":
             source = Path(payload["sourceDirectory"]).resolve()
             require(not source.is_relative_to(self.registry.root.resolve())
@@ -422,7 +432,7 @@ class GenerationControl:
                 require(operation["status"] != "COMPLETED" and payload["action"] == "rollback",
                         "JOURNAL_MISMATCH", "完成journalがないためresumeできません")
                 request = json.loads(operation["response"])
-            require("allocationOperationId" not in request.get("payload", {}),
+            require("allocationOperationId" not in request.get("payload", {}) and not request.get("postgresqlMediaRestore"),
                     "RECOVERY_REQUIRED", "PG targetは旧世代recoverで再利用できません")
             require(request["fingerprint"] == operation["fingerprint"]
                     and digest(canonical({"command": request["command"], "payload": request["payload"]})) == operation["fingerprint"]

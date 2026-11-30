@@ -26,6 +26,7 @@ def allocation_request(raw):
     metadata = {name: value[name] for name in ("purpose", "operationId", "target", "snapshotSha256")}
     metadata["requestSha256"] = digest(raw)
     validate_operation(metadata)
+    require(value["purpose"] in {"NEW_GAME", "RESTORE_EMPTY"}, "DB割当の用途はNEW_GAME/RESTORE_EMPTYだけです")
     for name in ("databaseName", "ownerRole", "maintenanceRole", "runtimeRole"):
         identifier(value[name])
     require(len({value[name] for name in ("ownerRole", "maintenanceRole", "runtimeRole")}) == 3,

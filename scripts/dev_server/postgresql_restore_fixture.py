@@ -6,7 +6,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
-import tempfile
 import uuid
 from .build_inputs import canonical, digest
 from .postgresql_restore import PostgresqlRestore
@@ -18,28 +17,11 @@ from .local_ipc import make_private
 
 
 
-def _guarded_restore_tool(backend, request, argv, deadline, stdout, stderr):
-    """媒体toolの全寿命でRestore本人の失効を監督する。自己tool以外は停止しない。"""
-    backend.check_session(request)
-    process = subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,
-        env=backend._environment(backend.profiles["maintenance"]),creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    try:
-        while process.poll() is None:
-            backend.check_session(request)
-            if time.monotonic() >= deadline:raise TimeoutError("復元tool期限を超過しました")
-            time.sleep(.05)
-        backend.check_session(request)
-        return process.wait()
-    finally:
-        if process.poll() is None:
-            process.terminate()
-            try:process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+from .postgresql_restore_media import _guarded_restore_tool, restore_archive, RestoreToolFailure
 
 
-def accept_restore(args, registry, token, backend, request, raw, cap, approval, sql, result, profile, protect, classpath):
+def accept_restore(args, registry, token, backend, request, raw, cap, approval, sql, result, profile, protect, classpath,
+                   *, callback_factory=None, media_restore=None, negative_cases=("ddl", "data", "postdata", "acl", "adopt_acl")):
     deadline = time.monotonic()+300
     media = Path(backend.restore_settings["snapshotDirectory"])
     manifest_raw = (media/"manifest.json").read_bytes()
@@ -51,24 +33,10 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
         assert digest((media/"manifest.json").read_bytes()) == request["snapshotSha256"]
         assert digest(archive.read_bytes()) == manifest["dumpSha256"]
     def run_restore_tool(b, req, limit):
-        archive_check()
-        b._verify_files()
-        tool=Path(b.tools["directory"])/("pg_restore.exe" if os.name == "nt" else "pg_restore")
-        assert tool.name in b.tools["files"]
-        conn=b.profiles["maintenance"]["connection"]
-        argv=[str(tool),"--no-password","--no-owner","--no-privileges","--no-tablespaces","--exit-on-error",
-              "--single-transaction","--host="+conn["host"],"--port="+conn["port"],
-              "--username="+conn["role"],"--dbname="+conn["database"],"--role="+req["ownerRole"],str(archive)]
-        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
-            code=_guarded_restore_tool(b,req,argv,min(limit,time.monotonic()+90),output,diagnostic)
-            diagnostic.seek(0)
-            error=diagnostic.read(1048576).decode(errors="replace")
-        # 診断本文や接続秘密は出力しない。失敗段階のSQL種別だけを記録する。
-        flags=dict(copy="COPY " in error,alter="ALTER TABLE" in error,create="CREATE TABLE" in error)
-        if code:raise RestoreToolFailure(flags)
-        archive_check()
-        return digest(canonical(dict(argv=argv,exitCode=0,archiveSha256=manifest["dumpSha256"])))
+        return restore_archive(b, req, limit)
     def callbacks(b, req, mode=None):
+        if callback_factory is not None:
+            return callback_factory(b, req, mode)
         def restore(receipt, limit):
             if mode=="ddl":sql("CREATE TABLE public.players(id int);",req["databaseName"])
             if mode in ("data","postdata"):
@@ -108,27 +76,33 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
             return digest(script.encode())
         return dict(restore_media=restore,verify_contents=contents,set_permissions=permissions,
                     configure_runtime=lambda receipt,limit:permissions(receipt,limit,runtime=True))
-    final=PostgresqlRestore(registry,backend,**callbacks(backend,request)).restore(token,raw,cap,digest(cap),
-        capacity_approval=approval,deadline=deadline)
-    assert final["state"]=="ADOPTED" and final["data"]["status"]["state"]["stateRevision"]==0
-    result["adopted"]=final
-    from .postgresql_context import ContractError
-    try:
-        PostgresqlRestore(registry,backend,**callbacks(backend,request)).restore(token,raw,cap,digest(cap),
-            capacity_approval=approval,deadline=time.monotonic()+30)
-    except ContractError as error:
-        assert "記録済み" in str(error), "別の失敗を同target再実行拒否に代用しません"
-        result["closedRestoreRejected"]=True
-    else:raise RuntimeError("採用済みtargetを再使用しました")
-    assert sql("SELECT NOT has_database_privilege('restore_game','allocation_restore','CONNECT');")=="t"
-    # 生成済みworld/shop実体は上書きせず、S4の正式世代構築へ渡す。
-    artifact=registry.root/"artifacts"/backend.artifact_id
-    shutil.copytree(args.bundle,artifact)
-    game=profile("restore_game",request["databaseName"],"restore_game")
-    registry.runtime.configure_postgresql("persistent-01",backend,game,capacity_approval=approval,prepare_timeout_seconds=600)
-    prepared=registry.execute("prepare",dict(token,artifactId=backend.artifact_id,generationId=request["target"]["generation"],
-        seed=148,acceptEula=True,allocationOperationId=request["operationId"]),operation_id="s5-adopt-prepare")
-    result["restoredPrepared"]=prepared
+    if media_restore is not None:
+        final, prepared = media_restore()
+        result["adopted"] = final
+        result["restoredPrepared"] = prepared
+        assert sql("SELECT NOT has_database_privilege('restore_game','allocation_restore','CONNECT');") == "t"
+    else:
+        final=PostgresqlRestore(registry,backend,**callbacks(backend,request)).restore(token,raw,cap,digest(cap),
+            capacity_approval=approval,deadline=deadline)
+        assert final["state"]=="ADOPTED" and final["data"]["status"]["state"]["stateRevision"]==0
+        result["adopted"]=final
+        from .postgresql_context import ContractError
+        try:
+            PostgresqlRestore(registry,backend,**callbacks(backend,request)).restore(token,raw,cap,digest(cap),
+                capacity_approval=approval,deadline=time.monotonic()+30)
+        except ContractError as error:
+            assert "記録済み" in str(error), "別の失敗を同target再実行拒否に代用しません"
+            result["closedRestoreRejected"]=True
+        else:raise RuntimeError("採用済みtargetを再使用しました")
+        assert sql("SELECT NOT has_database_privilege('restore_game','allocation_restore','CONNECT');")=="t"
+        # 生成済みworld/shop実体は上書きせず、S4の正式世代構築へ渡す。
+        artifact=registry.root/"artifacts"/backend.artifact_id
+        shutil.copytree(args.bundle,artifact)
+        game=profile("restore_game",request["databaseName"],"restore_game")
+        registry.runtime.configure_postgresql("persistent-01",backend,game,capacity_approval=approval,prepare_timeout_seconds=600)
+        prepared=registry.execute("prepare",dict(token,artifactId=backend.artifact_id,generationId=request["target"]["generation"],
+            seed=148,acceptEula=True,allocationOperationId=request["operationId"]),operation_id="s5-adopt-prepare")
+        result["restoredPrepared"]=prepared
     generation=Path(request["worldRoot"]).parent
     pg=registry.runtime.postgresql["persistent-01"]
     # 認証contextは限定合成fixture。起動gate・Registry正本・SQLは製品実装を使う。
@@ -188,7 +162,7 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
     # 以下は独立Registry/未使用targetで失敗予約を保持する実PG負例。
     negatives={}
     original_passfile = Path(backend.profiles["maintenance"]["passfile"]).read_bytes()
-    for mode in ("ddl","data","postdata","acl","adopt_acl"):
+    for mode in negative_cases:
         inv=deepcopy(registry.inventory);m=args.root/("negative-"+mode);inv["managementRoot"]=str(m);inv["backup"]["destination"]=str(m.parent/("backup-"+mode))
         initialize(inv,operation_id="s5-init-"+mode.replace("_","-"));reg=Registry(m)
         lease=reg.execute("acquire",dict(instanceId="persistent-01",owner="s5-fixture",ttlSeconds=3600),operation_id="acquire-"+mode.replace("_","-"))
@@ -241,9 +215,3 @@ def accept_restore(args, registry, token, backend, request, raw, cap, approval, 
     protect(Path(backend.profiles["maintenance"]["passfile"]), original_passfile)
     result["restoreNegatives"]=negatives
     print("S5全体復元/adopt・Registry/実CONNECT gate・公開writer正常保存・実PG失敗保持: 成功",flush=True)
-
-
-class RestoreToolFailure(RuntimeError):
-    def __init__(self,phase):
-        super().__init__("固定全体pg_restoreの失敗")
-        self.phase=phase

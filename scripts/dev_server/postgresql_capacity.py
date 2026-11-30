@@ -24,16 +24,16 @@ def _hash(value):
 
 
 def validate_operation(value):
-    """元要求のhashはcallerの正本から渡す。新DBの4 UUIDと用途を変更できない。"""
+    """元要求のhashはcallerの正本から渡す。割当先又は採取元の4 UUIDと用途を固定する。"""
     fields(value, {"purpose", "operationId", "requestSha256", "target", "snapshotSha256"})
-    require(value["purpose"] in ("NEW_GAME", "RESTORE_EMPTY"), "未対応の割当用途です")
+    require(value["purpose"] in ("NEW_GAME", "RESTORE_EMPTY", "SNAPSHOT"), "未対応の容量確認用途です")
     canonical_uuid(value["operationId"])
     _hash(value["requestSha256"])
     fields(value["target"], {"deploymentUuid", "databaseUuid", "worldUuid", "generation"})
     for item in value["target"].values():
         canonical_uuid(item)
-    if value["purpose"] == "NEW_GAME":
-        require(value["snapshotSha256"] is None, "NEW_GAMEにsnapshotは指定できません")
+    if value["purpose"] != "RESTORE_EMPTY":
+        require(value["snapshotSha256"] is None, "割当前・採取前のsnapshotは指定できません")
     else:
         _hash(value["snapshotSha256"])
 

@@ -1,10 +1,9 @@
 """停止確認済みの試験rootを、新しい保存先へ通常コピーして照合する。"""
-import os
 from pathlib import Path
 import shutil
 
 from .build_inputs import canonical, digest
-from .local_ipc import make_private, plain_path
+from .local_ipc import plain_path
 from .registry import require
 from .runtime_bundle import _files
 from . import storage
@@ -50,12 +49,7 @@ def copy_verified_tree(source: Path, destination: Path) -> dict:
         require(original.stat().st_nlink == 1, "UNSUPPORTED_FILE", "共有hardlinkはコピーできません")
         require(shutil.disk_usage(destination).free > entry["size"] + 65536,
                 "NO_SPACE", "コピー中に保存先の空き容量が不足しました")
-        with original.open("rb") as reader, copied.open("xb") as writer:
-            make_private(copied, executable=os.name != "nt" and os.access(original, os.X_OK))
-            shutil.copyfileobj(reader, writer)
-            writer.flush()
-            os.fsync(writer.fileno())
-        storage.flush(copied)
+        storage.copy(original, copied)
     for directory in reversed(directories):
         storage.sync_directory(destination / directory)
     storage.sync_directory(destination)
