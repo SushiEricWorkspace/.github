@@ -24,6 +24,9 @@ from . import test_runtime_bundle as bundle_tests
 from .test_supervisor import RegistryFixture
 
 
+BOOT_ID = "00000000-0000-4000-8000-000000000001"
+
+
 class FakeProcess:
     def __init__(self, adapter):
         self.adapter = adapter
@@ -46,7 +49,7 @@ class FakeProcess:
         self.props = dict(value.removeprefix("-Dsushieric.managed.").split("=", 1)
                           for value in values if value.startswith("-Dsushieric.managed."))
         self.identity = {"pid": self.pid, "startId": str(self.pid), "startMillis": self.pid,
-                         "bootId": "native-boot", "cwd": str(cwd.resolve()), "executable": arguments[0],
+                         "bootId": BOOT_ID, "cwd": str(cwd.resolve()), "executable": arguments[0],
                          "commandHash": command_hash(arguments), "owner": "native-owner"}
         self.endpoints = instance_endpoints(next(item for item in adapter.inventory["instances"]
                                                  if item["instanceId"] == self.props["instanceId"]))
@@ -132,7 +135,7 @@ class FakeManaged:
     def __init__(self, runtime):
         self.runtime = runtime
         self.sessions = {}
-        self.transport = SimpleNamespace(native=SimpleNamespace(transport='windows-pipe', host_boot=lambda: ('a' * 64, 'native-boot')))
+        self.transport = SimpleNamespace(native=SimpleNamespace(transport='windows-pipe', host_boot=lambda: ('a' * 64, BOOT_ID)))
 
     def approved(self, row, generation):
         pass

@@ -261,8 +261,11 @@ def _match_managed_candidate(root: Path, profile: dict):
     if profile["version"] == 2:
         additions.discard("-Dorg.sqlite.tmpdir=${privateTmp}")
         additions.add("-Dsushieric.postgresql.settings=${postgresSettings}")
-        if profile["platform"] == "Windows":
-            from .postgresql_native import JVM_ARGS
+        if profile["platform"] in {"Windows", "Darwin"}:
+            if profile["platform"] == "Darwin":
+                from .postgresql_darwin import JVM_ARGS
+            else:
+                from .postgresql_native import JVM_ARGS
             additions.update(JVM_ARGS)
             _require(all(argument in profile["jvmArgs"] for argument in JVM_ARGS),
                      "managed candidate: 固定JNA nativeの設定が必要です")

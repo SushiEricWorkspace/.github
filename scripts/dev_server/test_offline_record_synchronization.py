@@ -519,7 +519,7 @@ class SynchronizedCloseTests(unittest.TestCase):
         self.assertEqual([],late);self.pending()
 
     def test_mac_full_sync_is_required_and_uses_original_pin(self):
-        self.fail_write();full=Mock();fcntl=SimpleNamespace(fcntl=full,F_FULLFSYNC=51)
+        self.fail_write();full=Mock();fcntl=SimpleNamespace(**(vars(sys.modules.get("fcntl", SimpleNamespace())) | dict(fcntl=full,F_FULLFSYNC=51)))
         with patch.object(offline_control,'sys',SimpleNamespace(platform='darwin')),patch.dict(sys.modules,{'fcntl':fcntl}):
             self.assertEqual('OFFLINE_CLOSE_SYNCHRONIZED',self.recover()['status'])
         full.assert_called_once_with(self.frame[7],51)
@@ -527,7 +527,7 @@ class SynchronizedCloseTests(unittest.TestCase):
 
     def test_mac_full_sync_failure_preserves_unknown_without_retry(self):
         self.fail_write();full=Mock(side_effect=OSError('完全同期不明'))
-        fcntl=SimpleNamespace(fcntl=full,F_FULLFSYNC=51)
+        fcntl=SimpleNamespace(**(vars(sys.modules.get("fcntl", SimpleNamespace())) | dict(fcntl=full,F_FULLFSYNC=51)))
         with self.case.no_terminal_write(),patch.object(offline_control,'sys',SimpleNamespace(platform='darwin')), \
              patch.dict(sys.modules,{'fcntl':fcntl}):
             with self.assertRaises(OSError):self.recover()
@@ -537,7 +537,7 @@ class SynchronizedCloseTests(unittest.TestCase):
 
     def test_mac_full_sync_deadline_starts_no_following_read(self):
         self.fail_write();full=Mock(side_effect=lambda *args:setattr(self.f,'clock',20));read=self.frame[1].read;late=[]
-        fcntl=SimpleNamespace(fcntl=full,F_FULLFSYNC=51)
+        fcntl=SimpleNamespace(**(vars(sys.modules.get("fcntl", SimpleNamespace())) | dict(fcntl=full,F_FULLFSYNC=51)))
         def observed(*args):
             if self.f.clock>=20:late.append(True)
             return read(*args)

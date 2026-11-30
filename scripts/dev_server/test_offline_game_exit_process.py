@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from . import offline_process as target
 from . import test_offline_process as fixture
+from .test_offline_process import BOOT_ID
 from .registry import RegistryError
 
 
@@ -69,7 +70,7 @@ class OfflineGameExitProcessTests(unittest.TestCase):
         self.observer_code = 0
         self.after_receive = lambda: None
         self.data_phase = 'SavedPendingExit'
-        self.game = dict(hostHash='a' * 64, bootId='boot', pid=self.m.pid, startId='m-start')
+        self.game = dict(hostHash='a' * 64, bootId=BOOT_ID, pid=self.m.pid, startId='m-start')
         self.input = fixture.frame()
         self.input.update(worldUuid=fixture.WORLD, runUuid=fixture.RUN, expectedRevision=3,
                           expectedStateSha256='c' * 64, gameOwner=self.game,
@@ -399,7 +400,7 @@ class OfflineGameExitProcessTests(unittest.TestCase):
         import os
         self.m.pid = os.getpid()
         self.m_identity = deepcopy(self.adapter.parent)
-        self.input['gameOwner'] = dict(hostHash='a'*64, bootId='boot', pid=self.m.pid, startId='parent-start')
+        self.input['gameOwner'] = dict(hostHash='a'*64, bootId=BOOT_ID, pid=self.m.pid, startId='parent-start')
         with self.assertRaises(RegistryError): self.observe()
         self.assertEqual((0,0,0,0), self.effects())
         self.unknown()

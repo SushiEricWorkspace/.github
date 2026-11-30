@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import inspect
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 from . import mod_control_runtime, offline_control, runtime_bundle, runtime_control, runtime_process
 from . import test_offline_start_descriptor as descriptors
 from .build_inputs import ContractError, digest
+from .test_offline_process import BOOT_ID
 from .registry import RegistryError
 
 
@@ -39,7 +41,7 @@ class StartCreationTests(unittest.TestCase):
             self.generated += 1
             self.m.pid, self.m.group, self.m.handle, self.m.thread = 98765, nonce, 502, 503
             self.m.stage = 'CREATED'
-            self.identity = dict(pid=self.m.pid,startId='original',bootId='boot',cwd=str(cwd.resolve()),
+            self.identity = dict(pid=self.m.pid,startId='original',bootId=BOOT_ID,cwd=str(cwd.resolve()),
                 executable=arguments[0],commandHash=runtime_process.command_hash(arguments))
             created()
             self.m.thread, self.m.stage = None, 'RUNNING'
@@ -377,9 +379,11 @@ class StartCreationTests(unittest.TestCase):
         self.assertNotIn('commandHash',json.loads(self.f.f.rows()[0]['record']))
         self.assertEqual(0,self.generated)
 
+    @unittest.skipUnless(os.name == "nt", "Windows security descriptor/元process生成専用")
     def test_real_owned_start_preparation_deadline_generates_zero(self):
         self.real_owned_preparation(lambda:setattr(self.b.base.f,'clock',self.b.base.f.deadline))
 
+    @unittest.skipUnless(os.name == "nt", "Windows security descriptor/元process生成専用")
     def test_real_owned_start_preparation_commit_generates_zero(self):
         self.real_owned_preparation(lambda:self.b.commit('epoch'))
 

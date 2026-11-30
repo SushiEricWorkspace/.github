@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from . import offline_control as target
 from .build_inputs import canonical, digest
+from .test_offline_process import BOOT_ID
 from .registry import RegistryError
 from .contracts import ContractError
 from . import test_mod_control_startup as startup_tests
@@ -126,7 +127,7 @@ class OfflineControlTests(unittest.TestCase):
         with f.transaction() as db:
             db.execute("INSERT INTO writer_sessions VALUES ('writer-a','slot-a',?,?,?,?,?,123,'{}','CLOSED',0)",
                        (f.token['leaseId'],f.token['epoch'],f.token['expectedGeneration'],self.run['runId'],self.run['nonce']))
-            closed = dict(proxyExited=True,proxyChildrenExited=True,proxyIdentity=dict(hostHash='a'*64,bootId='boot',pid=456,startId='456'))
+            closed = dict(proxyExited=True,proxyChildrenExited=True,proxyIdentity=dict(hostHash='a'*64,bootId=BOOT_ID,pid=456,startId='456'))
             db.execute("INSERT INTO writer_operations VALUES ('close-a','hash','writer-a','writer-close','COMPLETED',?)",(json.dumps(closed),))
 
     def test_registry_reservation_precedes_owner_and_open_stays_pending(self):

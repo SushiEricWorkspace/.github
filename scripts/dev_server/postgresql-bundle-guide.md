@@ -7,7 +7,7 @@
 ## 基準と再利用
 
 - .github: feature/issue-148、起点main `7dcd756327f9f77ea2481d4b058a40e7304f11dc`。引継ぎ済みのremote照合を再利用し、開始時のHEAD/origin/main一致とcleanを確認する。developはない。
-- Mod: `21c874e7172ff9486a8e472c5c448c8ffeece49d`（PR #634のPG bundle受付とPR #635のNO-SOURCE出力実在化）。正式入力正本hashと公開vectorは不変。
+- Mod: `2335dc115cdee834a287bf8b6663ff29bdfda14d`（PR #634のPG bundle受付とPR #635のNO-SOURCE出力実在化）。正式入力正本hashと公開vectorは不変。
 - DataModel/Host: 0.4.0、`aa0a3b7ed4221eae79c82acde15db536620548ca`。
 - Core: 0.2.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
 
@@ -73,7 +73,7 @@ Python test前RAM 8GiB、Gradle/Java helper前16GiB、PG起動前24GiB、全てC
 
 両profileのclasspath・DLI・remapは実在する同じ凍結入力を参照する。新Modは正規buildで宣言済みのNO-SOURCE出力も用意する。管理側で非実在directoryを補完する処理は追加しない。
 
-GameTest PG設定は元runDirectory直下だけを実行時slotへ分類し、実DB参照や秘密の内容を収録しない。独立native閉包はbundle外の承認itemにartifact/manifest hashと共に保持し、Pの承認入口で照合する。閉包未承認でのM起動と、限定PG準備を経ない汎用GameTest launchは拒否する。Windhawk除外済みの連絡後に独立閉包・Windows実P/Mを受け入れる。macOSは今回対象外である。
+GameTest PG設定は元runDirectory直下だけを実行時slotへ分類し、実DB参照や秘密の内容を収録しない。独立native閉包はbundle外の承認itemにartifact/manifest hashと共に保持し、Pの承認入口で照合する。閉包未承認でのM起動と、限定PG準備を経ない汎用GameTest launchは拒否する。Windhawk除外済みの連絡後に独立閉包・Windows実P/Mを受け入れる。Darwin arm64の独立承認と実受入は[PG参照ガイド](postgresql-context-guide.md#darwin-arm64の独立native承認)を参照する。
 
 
 ### Loom生成runtime resource・DLI/remap（追補v2）

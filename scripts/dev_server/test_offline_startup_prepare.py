@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from . import mod_control_runtime, mod_control_startup, offline_control, runtime_bundle
 from . import test_offline_start_creation as creation
 from .build_inputs import canonical, digest
+from .test_offline_process import BOOT_ID
 from .registry import RegistryError
 from .test_mod_control_wire_v2 import VECTORS
 
@@ -29,8 +30,8 @@ class StartupPrepareTests(unittest.TestCase):
         def owner(native, adapter, pid):
             if pid == 98765:
                 self.owner_hook()
-                return dict(hostHash='a'*64, bootId='boot', pid=pid, startId='original')
-            return dict(hostHash='a'*64, bootId='boot', pid=101, startId='start')
+                return dict(hostHash='a'*64, bootId=BOOT_ID, pid=pid, startId='original')
+            return dict(hostHash='a'*64, bootId=BOOT_ID, pid=101, startId='start')
         self.enterContext(patch.object(mod_control_runtime, 'process_identity', side_effect=owner))
         profile = mod_control_runtime._read_managed_profile(self.b.profile)
         self.enterContext(patch.object(mod_control_startup, '_read_managed_profile', return_value=profile))

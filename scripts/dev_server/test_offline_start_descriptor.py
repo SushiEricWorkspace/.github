@@ -1,17 +1,19 @@
 """新run/ports正本からdescriptor準備への接続を合成nativeと実Registryで検証する。"""
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from . import mod_control_runtime, offline_control
+from . import mod_control_runtime, offline_control, offline_process
 from . import test_offline_start_record as records
 from .build_inputs import canonical, digest
 from .mod_control_runtime import ManagedRuntime
 from .mod_control_transport import ModControlTransport
+from .test_offline_process import BOOT_ID
 from .registry import RegistryError
 
 
@@ -21,7 +23,15 @@ class StartDescriptorTests(unittest.TestCase):
         self.addCleanup(self.f.doCleanups)
         self.f.setUp()
         self.b, self.runtime, self.offline = self.f.b, self.f.runtime, self.f.offline
-        self.native = self.b.base.p.native
+        self.native = copy(self.b.base.p.native)
+        self.native.transport = "windows-pipe" if os.name == "nt" else "macos-unix"
+        if os.name != "nt":
+            original_identity = offline_process.process_identity
+            def identity(native, adapter, pid):
+                fixture = copy(native)
+                fixture.transport = "windows-pipe"
+                return original_identity(fixture, adapter, pid)
+            self.enterContext(patch.object(offline_process, "process_identity", side_effect=identity))
         self.pin = SimpleNamespace(handle=11, nodes=[], writer=None, close_unknown=False,
                                    create=Mock(), check=Mock(), close=Mock())
         self.listener = SimpleNamespace(handle=12, active=False, open=Mock(), close=Mock())
@@ -40,10 +50,10 @@ class StartDescriptorTests(unittest.TestCase):
         self.managed.approved = lambda row,generation:(self.b.approval,self.b.profile)
         self.runtime.managed = self.managed
         self.enterContext(patch.object(mod_control_runtime, 'process_identity', return_value={
-            'hostHash':'a'*64, 'bootId':'boot', 'pid':101, 'startId':'start'}))
+            'hostHash':'a'*64, 'bootId':BOOT_ID, 'pid':101, 'startId':'start'}))
         self.enterContext(patch.object(self.managed, '_world', return_value=Path(self.b.base.o.state['paths']['worldRoot'])))
         self.enterContext(patch.object(mod_control_runtime, '_read_managed_profile', return_value={
-            'platform':'Windows','environment':{},'dliText':'fixture\n', 'classpath':['fixture.jar'],
+            'platform':('Windows' if os.name == 'nt' else 'Darwin'),'environment':{},'dliText':'fixture\n', 'classpath':['fixture.jar'],
             'remapClasspath':['fixture.jar'],'jvmArgs':['-Dcontrol=${controlDescriptor}','-Dproof=${proofPath}'],
             'mainClass':'FixtureMain','args':[],'argfileEncoding':'utf-8'}))
 

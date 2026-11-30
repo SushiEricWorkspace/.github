@@ -158,8 +158,6 @@ class ManagedRuntime:
         require(manifest["schemaVersion"] == 3 or "nativeClosure" not in item,
                 "PROFILE_MISMATCH", "旧layoutへPG native承認を流用できません")
         if manifest["schemaVersion"] == 3:
-            require(item["expectedEvidence"]["platform"]["os"] == "Windows",
-                    "PROFILE_REQUIRED", "macOSのPG native実承認は未対応です")
             from .postgresql_native import verify_approval
             require(type(item.get("nativeClosure")) is dict,
                     "PROFILE_REQUIRED", "artifactへ束縛した独立native閉包の承認が必要です")
