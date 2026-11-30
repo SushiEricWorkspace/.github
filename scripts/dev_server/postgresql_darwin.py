@@ -226,15 +226,21 @@ def observe_closure(root, profiles):
             expected_native(root, record)
             return record
         finally:
-            if process.poll() is None:
-                try:
-                    process.stdin.write(b"close\n")
-                    process.stdin.flush()
-                    process.wait(timeout=30)
-                except (OSError, subprocess.TimeoutExpired):
-                    process.terminate()
-                    process.wait(timeout=10)
-            process.stdin.close()
-            process.stdout.close()
-            thread.join(timeout=2)
+            try:
+                if process.poll() is None:
+                    try:
+                        process.stdin.write(b"close\n")
+                        process.stdin.flush()
+                        process.wait(timeout=30)
+                    except (OSError, subprocess.TimeoutExpired):
+                        process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+            finally:
+                process.stdin.close()
+                process.stdout.close()
+                thread.join(timeout=2)
             _require(process.returncode == 0 and not thread.is_alive(), "Darwin probeが正常終了しませんでした")

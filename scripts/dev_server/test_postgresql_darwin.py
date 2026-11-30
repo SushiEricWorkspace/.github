@@ -1,13 +1,14 @@
 """Darwin閉包の出典・cache結束と、配置先の独立FILE照合。"""
 from copy import deepcopy
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
-from .build_inputs import digest
+from .build_inputs import canonical, digest
 from .contracts import ContractError
 from . import postgresql_darwin as native
 from .postgresql_native import expected_native, expected_jdk, verify_approval
@@ -88,6 +89,81 @@ class DarwinApprovalTests(unittest.TestCase):
         self.record["unapproved"] = [dict(path="/foreign/injected.dylib", reason="出典外")]
         verify_approval(self.root, self.inventory, self.record)
         self.assertEqual(3, len(self.inventory["nativeSources"]))
+
+
+class DarwinProbeShutdownTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "bundle"
+        (self.root / "launch").mkdir(parents=True)
+        for name in ("server-launch.cfg", "server-remap-classpath.txt"):
+            (self.root / "launch" / name).write_bytes(b"fixture")
+        self.profiles = dict(server=dict(classpath=[], jvmArgs=[], mainClass="FixtureMain"))
+        self.process = Mock()
+        self.process.poll.return_value = None
+        self.process.returncode = -9
+        self.reader = Mock()
+        self.reader.is_alive.return_value = False
+        self.enterContext(patch("dev_server.macos_resources.require_resources"))
+        self.enterContext(patch.object(native.subprocess, "run"))
+        self.popen = self.enterContext(patch.object(native.subprocess, "Popen", return_value=self.process))
+        self.enterContext(patch("queue.Queue", return_value=Mock(get=Mock(return_value=True))))
+        self.enterContext(patch("threading.Thread", return_value=self.reader))
+        cache = "11111111-1111-1111-1111-111111111111"
+        read = native.regular_bytes
+        snapshot = canonical(dict(cacheUuid=cache, images=[]))
+        self.enterContext(patch.object(native, "regular_bytes",
+            side_effect=lambda path, **kwargs: snapshot if path.name == "snapshot.json" else read(path, **kwargs)))
+        self.enterContext(patch.object(native, "_cache",
+            return_value=(dict(os="Darwin", machine="arm64", osBuild="26B131"), cache, {})))
+        self.enterContext(patch.object(native, "expected_native"))
+
+    def test_term_timeout_kills_and_reaps_same_probe_before_cleanup(self):
+        self.process.wait.side_effect = [subprocess.TimeoutExpired("probe", 30),
+                                        subprocess.TimeoutExpired("probe", 10), -9]
+        with self.assertRaisesRegex(ContractError, "正常終了"):
+            native.observe_closure(self.root, self.profiles)
+        self.popen.assert_called_once()
+        self.process.terminate.assert_called_once_with()
+        self.process.kill.assert_called_once_with()
+        self.assertEqual([call(timeout=30), call(timeout=10), call()], self.process.wait.call_args_list)
+        self.process.stdin.close.assert_called_once_with()
+        self.process.stdout.close.assert_called_once_with()
+        self.reader.join.assert_called_once_with(timeout=2)
+
+    def test_reap_failure_still_closes_pipes_and_joins_reader(self):
+        self.process.wait.side_effect = [subprocess.TimeoutExpired("probe", 30),
+                                        subprocess.TimeoutExpired("probe", 10), OSError("wait失敗")]
+        with self.assertRaisesRegex(OSError, "wait失敗"):
+            native.observe_closure(self.root, self.profiles)
+        self.process.kill.assert_called_once_with()
+        self.assertEqual([call(timeout=30), call(timeout=10), call()], self.process.wait.call_args_list)
+        self.process.stdin.close.assert_called_once_with()
+        self.process.stdout.close.assert_called_once_with()
+        self.reader.join.assert_called_once_with(timeout=2)
+
+    def test_term_wait_failure_still_closes_pipes_and_joins_reader(self):
+        self.process.wait.side_effect = [subprocess.TimeoutExpired("probe", 30), OSError("term wait失敗")]
+        with self.assertRaisesRegex(OSError, "term wait失敗"):
+            native.observe_closure(self.root, self.profiles)
+        self.process.terminate.assert_called_once_with()
+        self.process.kill.assert_not_called()
+        self.process.stdin.close.assert_called_once_with()
+        self.process.stdout.close.assert_called_once_with()
+        self.reader.join.assert_called_once_with(timeout=2)
+
+    def test_normal_close_keeps_original_wait_and_cleanup(self):
+        self.process.returncode = 0
+        native.observe_closure(self.root, self.profiles)
+        self.process.stdin.write.assert_called_once_with(b"close\n")
+        self.process.stdin.flush.assert_called_once_with()
+        self.process.wait.assert_called_once_with(timeout=30)
+        self.process.terminate.assert_not_called()
+        self.process.kill.assert_not_called()
+        self.process.stdin.close.assert_called_once_with()
+        self.process.stdout.close.assert_called_once_with()
+        self.reader.join.assert_called_once_with(timeout=2)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Darwin実FILE API専用")
