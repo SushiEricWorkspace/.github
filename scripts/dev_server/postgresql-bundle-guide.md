@@ -7,7 +7,7 @@
 ## 基準と再利用
 
 - .github: feature/issue-148、起点main `7dcd756327f9f77ea2481d4b058a40e7304f11dc`。引継ぎ済みのremote照合を再利用し、開始時のHEAD/origin/main一致とcleanを確認する。developはない。
-- Mod: `667d858c4f4388156daf042421a2f4f7a1033db1`。
+- Mod: `21c874e7172ff9486a8e472c5c448c8ffeece49d`（PR #634のPG bundle受付とPR #635のNO-SOURCE出力実在化）。正式入力正本hashと公開vectorは不変。
 - DataModel/Host: 0.4.0、`aa0a3b7ed4221eae79c82acde15db536620548ca`。
 - Core: 0.2.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
 
@@ -47,7 +47,7 @@ dataLayout v2の`databaseAdapters`は登録型`postgresql-pgdump-v1`だけを1�
 
 成果物hash/originの正本は固定Mod commitの`gradle/postgresql-release-inputs.json`。Git blob原本のSHA-256だけを管理側でpinし、`inputs/postgresql-release-inputs.json`へ収録する。Windows checkoutのCRLFだけを読取時にLFへ揃え、原本hashと照合する。同じhash一覧を管理側に複製しない。DataModel JAR/POM、同版Host ZIP/POM、Core JAR/POM/moduleの7件を固定し、既存発行lock/Release原本/タグ/POM照合を継続する。Hostのdocs/vector/licenseは実配布形式として収録し、全byteをbundleで検証する。旧C/W helperと旧managed候補はPGへ収録しない。
 
-S1のfreeze/verifyは実JVM/PGを開始しない。PGのlaunch_commandとHost CLI選択は未対応として作用前拒否する。既存generation prepareとtemplate-initも旧layout限定なのでPGを拒否する。S1成功はNEW_GAME prepare/start、実P、両OSnative、実DB割当、実復元成功を意味しない。
+S1実装時点のfreeze/verifyは実JVM/PGを開始しない。PGのlaunch_commandとHost CLI選択は未対応として作用前拒否する。既存generation prepareとtemplate-initも旧layout限定なのでPGを拒否する。S1成功はNEW_GAME prepare/start、実P、両OSnative、実DB割当、実復元成功を意味しない。
 PGのserver/gameTest classpathは固定DataModel/Coreの実解決JARを各1件参照する必要がある。runtimeのlaunchと保存server profileも照合し、正式JARの収録だけで実使用済みとは扱わない。管理起動用profileの承認はS2の担当範囲とする。
 classpath・DLI classPathGroups・remapの参照先は、記録済み解決依存と固定したMod出力directoryに限定する。依存一覧外の追加JARは受け付けない。旧helperとmanaged候補の禁止パスはNFC/casefoldで判定し、旧C/W・proxyコマンド入口からのPG選択も拒否する。
 directoryは`classes/<hash>`という保存名だけで許可しない。固定Mod commitのsource root配下にある`build/classes/{java,kotlin}/{main,gametest,postgresFixture}`と`build/resources/{main,gametest,postgresFixture}`だけを、`inputs/mod-outputs.json` version 1へ記録する。記録はsourceCommitとoutputs（source相対path・bundle directory・全fileの相対path/size/SHA-256）を持ち、verifyは内容hashで導いたdirectory名とbundle実体を照合する。空出力も固定markerで検証する。通常serverはmainのみ、gameTestは3 source setを参照できる。
@@ -65,3 +65,28 @@ PGの段階prepare→freezeは正式監査入力でprepareし、その準備ID�
 S1にユーザー判断が必要な未確定仕様はない。後続のloopback/port、deployment、生成DB/role、root外secret/passfile、TLS、PG data/WAL配置と容量見積/有効期限は運用時に確定し、推測で埋めない。Data API不足が判明した場合はメインへ返し、共有契約を独断で変更しない。
 
 Python test前RAM 8GiB、Gradle/Java helper前16GiB、PG起動前24GiB、全てC 100GiB以上を小数比較する。PG容量負例は専用fixture/fake。禁止ポート・保持資源・共有PG service・他worktree/プロセスへ作用しない。
+
+
+## S4作業中のWindows freezeとの差分
+
+固定JNA DLL・出典記録・独立観測helper sourceをbundleの必須fileへ加える。freeze/verifyは独立native観測や実PG/Mを開始しない。詳細と起動Profileは[PG参照ガイド](postgresql-context-guide.md#s4作業中のwindows固定native)を参照する。旧PG bundleを変更せず、現sourceと必要な正式入力から再freezeする。
+
+両profileのclasspath・DLI・remapは実在する同じ凍結入力を参照する。新Modは正規buildで宣言済みのNO-SOURCE出力も用意する。管理側で非実在directoryを補完する処理は追加しない。
+
+GameTest PG設定は元runDirectory直下だけを実行時slotへ分類し、実DB参照や秘密の内容を収録しない。独立native閉包はbundle外の承認itemにartifact/manifest hashと共に保持し、Pの承認入口で照合する。閉包未承認でのM起動と、限定PG準備を経ない汎用GameTest launchは拒否する。Windhawk除外済みの連絡後に独立閉包・Windows実P/Mを受け入れる。macOSは今回対象外である。
+
+
+### Loom生成runtime resource・DLI/remap（追補v2）
+
+PG recipeのgeneratedResourcesはloom-mappingsとloom-minecraftだけを受理する。生成file・generator・全originをcompile前dependencyInputsへ結び、generatorは固定fabric-loom plugin、artifact originはrecipe.artifacts同一coordinate/path/hashを要求する。loom-minecraftは実使用したMojang download（client/serverのID、SHA-256、version metadataのsha1）とintermediary artifactへ結び、remapInputsからの参照を必須とする。mapping/Minecraft生成を管理側で再実装しない。
+
+各profileのlaunchConfig.classPathGroupsは実DLIと文字列・group順序まで一致させ、全entryが同profile classpathに存在することを要求する。directoryは固定Mod出力の役割境界（server=main、gameTest=main/gametest/postgresFixture）を維持する。originalSha256とremovedEntriesはproducerの除去記録であり、管理側でfilterしない。gameTestで除去があっても件数だけでは拒否しない。
+
+remapInputsはsource=artifactまたはgeneratedの宣言を、実remap fileと順序/path/hashで照合する。file自体と全entryのcompile前lockを必須とし、宣言外fileやlockだけに載るfileを許可しない。
+
+inputs/generated-resources.json version 2へresources、mojangDownloads、profile別launchConfig/remap監査を収録する。source pathを可搬file参照へ変換し、除去entryはpathのSHA-256だけを記録する。originalSha256は元DLIのproducer出典記録として保持する。verifyは固定Loom/Minecraft、依存一覧、downloadのSHA-256/sha1、実DLI/remapをオフラインで再照合する。旧作業中PG bundleを編集せず、現sourceと新producer recipeから再freezeする。新Mod commit到着前は合成recipe検証だけとする。
+
+同GAVのremap元artifactと実行用artifactを両方監査する場合、tool記録は実server classpathの実体へ結ぶ。実行用候補が複数残る場合は拒否する。
+
+
+追補v2.2ではloom-minecraftのintermediary元artifactにentry=mappings/mappings.tinyとentrySha256を持たせ、loom-intermediary-tiny originの実fileへ結ぶ。両pathのcompile前lock・artifacts同一性・entrySha256とtiny SHA-256の一致、JAR内entryとtinyのbytes完全一致をfreeze/verifyで要求する。entry欠落・加工済みの不一致を推測で救済しない。実DLIのgroupが空の場合も空の宣言と完全一致し、profile/役割境界を変えず受理する。

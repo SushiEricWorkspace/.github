@@ -80,6 +80,7 @@ class PostgresqlBackend:
         source = bundle / "adapter/PostgresAllocationSession.java"
         classpath = [bundle / name for name in adapter["classpath"]]
         selected = {str(java), str(source), *map(str, classpath)}
+        selected.add(str(bundle / "adapter/PostgresRuntimeCli.java"))
         hashes = {str(bundle / entry["path"]): entry["sha256"] for entry in runtime["files"]
                   if str(bundle / entry["path"]) in selected}
         return cls(artifact_id=runtime["artifactId"], java=java, classpath=classpath, host_files=hashes,
@@ -223,17 +224,76 @@ class PostgresqlBackend:
         self._sql("maintenance", f'SET ROLE "{owner}"; REVOKE ALL ON SCHEMA public FROM PUBLIC; '
                   'ALTER DEFAULT PRIVILEGES REVOKE ALL ON FUNCTIONS FROM PUBLIC;', deadline=deadline)
 
-    def observe(self, request, *, deadline):
+    def observe(self, request, *, deadline, connected=False):
         db, runtime = request["databaseName"], request["runtimeRole"]
         value = self._sql("admin", f"""SELECT json_build_object('oid',oid,'name',datname,'owner',pg_get_userbyid(datdba),
             'tablespace',dattablespace,'runtimeConnect',has_database_privilege('{runtime}',oid,'CONNECT'),
             'cluster',(SELECT system_identifier::text FROM pg_control_system()))
             FROM pg_database WHERE datname='{db}' AND dattablespace=(SELECT oid FROM pg_tablespace WHERE spcname='pg_default');""", deadline=deadline)
         observed = json.loads(value)
-        require(observed["name"] == db and observed["owner"] == request["ownerRole"] and observed["runtimeConnect"] is False
+        require(observed["name"] == db and observed["owner"] == request["ownerRole"] and type(observed["runtimeConnect"]) is bool
+                and (connected is None or observed["runtimeConnect"] is connected)
                 and observed["cluster"] == self.cluster_identity,
                 "割当DBの所有者・接続遮断が一致しません")
         return observed
+
+    def runtime_host(self, mode, settings, *, deadline, shop=None):
+        """bundleへ固定した公開Dataの観測だけを実行する。設定は独立承認から渡す。"""
+        import uuid
+        self._verify_files()
+        source = self.session_source.with_name("PostgresRuntimeCli.java")
+        require(str(source) in self.host_files, "S4の公開Data観測sourceがbundleにありません")
+        require(mode in ("lookup", "probe", "status"), "未知のData観測です")
+        path = self.settings_root / ("runtime-" + uuid.uuid4().hex + ".json")
+        storage.write(path, canonical(settings))
+        extra = []
+        if os.name == "nt":
+            from .postgresql_native import NATIVE, SHA256
+            native = source.parent.parent / NATIVE
+            require(digest(regular_bytes(native)) == SHA256, "Data観測の固定JNA nativeが一致しません")
+            private_tmp = self.settings_root / ("tmp-" + uuid.uuid4().hex)
+            storage.mkdir(private_tmp)
+            extra = ["-Djna.boot.library.path=" + str(native.parent), "-Djna.nosys=true",
+                     "-Djna.noclasspath=true", "-Djava.io.tmpdir=" + str(private_tmp)]
+        arguments = [str(self.java), *extra, "-cp", os.pathsep.join(map(str, self.classpath)), "--source", "21", str(source), mode, str(path)]
+        if shop is not None:
+            require(mode == "lookup", "shop指定はbinding観測専用です")
+            arguments.append(str(shop))
+        timeout = deadline - time.monotonic()
+        require(timeout > 0, "Data観測期限を超過しました")
+        with private_file(self.settings_root, path, data_roots=self.data_roots):
+            result = subprocess.run(arguments, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                env=child_environment(self.java.parent), creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        require(result.returncode == 0 and 0 < len(result.stdout) <= 65536, "Data観測又はworld所有lockの取得に失敗しました")
+        return json.loads(result.stdout)
+
+    def runtime_connect(self, request, enabled, *, expected_database, deadline):
+        """元DBをtx内で再照合し、別OIDへのACL変更はrollbackする。"""
+        require(type(enabled) is bool, "CONNECT状態が不正です")
+        db, owner, role = (request[name] for name in ("databaseName", "ownerRole", "runtimeRole"))
+        expected = expected_database
+        require(all(type(expected[k]) is str and 0 < len(expected[k]) <= 10
+                    and expected[k][0] != "0" and expected[k].isascii() and expected[k].isdecimal()
+                    and int(expected[k]) <= 4294967295 for k in ("oid", "tablespace"))
+                and expected["name"] == db and expected["owner"] == owner
+                and type(expected["cluster"]) is str and expected["cluster"].isascii()
+                and expected["cluster"].isdecimal(), "元DBの生成識別が不正です")
+        before = self.observe(request, deadline=deadline, connected=None)
+        require(all(before[k] == expected[k] for k in ("oid", "name", "owner", "tablespace", "cluster")),
+                "CONNECT操作前に元DBが変更されました")
+        statement = f'GRANT CONNECT ON DATABASE "{db}" TO "{role}";' if enabled else f'REVOKE CONNECT ON DATABASE "{db}" FROM "{role}";'
+        check = f"""DO $pg_target$ BEGIN
+          IF NOT EXISTS(SELECT 1 FROM pg_database WHERE oid={expected['oid']} AND datname='{db}'
+            AND datdba=(SELECT oid FROM pg_roles WHERE rolname='{owner}') AND dattablespace={expected['tablespace']})
+            OR (SELECT system_identifier::text FROM pg_control_system()) <> '{expected['cluster']}'
+          THEN RAISE EXCEPTION 'PG target changed'; END IF;
+        END; $pg_target$;"""
+        self._sql("admin", "BEGIN; " + check + f' SET LOCAL ROLE "{owner}"; ' + statement +
+                  " RESET ROLE; " + check + " COMMIT;", deadline=deadline)
+        result = self.observe(request, deadline=deadline, connected=enabled)
+        require(all(result[k] == expected[k] for k in ("oid", "name", "owner", "tablespace", "cluster")),
+                "CONNECT操作後に元DBが変更されました")
+        return result
 
     def _host(self, settings, command, *, operation, phase, deadline):
         self._verify_files()

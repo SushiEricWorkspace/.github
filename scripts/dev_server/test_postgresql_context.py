@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from .build_inputs import canonical, digest
 from .contracts import ContractError
@@ -15,7 +16,7 @@ from .test_managed_profile import fixture, observed
 
 def vectors():
     raw = Path(__file__).with_name("mod-control-vectors-v3-pg.json").read_bytes().replace(b"\r\n", b"\n")
-    if digest(raw) != "07a46b5c84a8003d4c191e08b9a0ad45f7d57f640922cf0cafd11d06281e4faf":
+    if digest(raw) != "586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e":
         raise AssertionError("固定Mod#631 vectorが変更されています")
     return json.loads(raw)
 
@@ -97,7 +98,8 @@ class PostgresqlContextTests(unittest.TestCase):
                 with self.subTest(base=base, directory=directory), self.assertRaises(ContractError):
                     decode_descriptor(canonical(changed))
 
-    def test_fixed_mod_descriptor_and_pre_grant_both_platforms(self):
+    @patch("dev_server.postgresql_native.require_jna")
+    def test_fixed_mod_descriptor_and_pre_grant_both_platforms(self, _jna):
         value = vectors()
         for session in value["sessions"]:
             source = value["contexts"][session["contextId"]]

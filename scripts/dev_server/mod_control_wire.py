@@ -155,6 +155,9 @@ def _inner(payload, name, hash_name):
 
 
 def _status(value, phase):
+    if type(value) is dict and "storageContractVersion" in value:
+        from .postgresql_wire import status
+        return status(value)
     # Data全モデルの検証ではなく、controlの相関に必要な部分だけを取り出す。
     _fields(value, {"sha256", "state"})
     _hash(value["sha256"])
@@ -186,7 +189,7 @@ def decode_frame(frame: bytes) -> dict:
     return _validate_v1_message(_json(frame[4:]))
 
 
-def _validate_v1_message(value):
+def _validate_v1_message(value, *, postgresql=False):
     _fields(value, {"version", "purpose", "type", "phase", "operationId", "requestNonce", "descriptorSha256", "payload"})
     _require(type(value["version"]) is int and value["version"] == 1 and value["purpose"] == PURPOSE,
              "wireのversion/purposeが不正です")
@@ -214,6 +217,8 @@ def _validate_v1_message(value):
     if "management" in payload:
         _management(payload["management"])
     if phase == "BOUND":
+        _require(postgresql or "storageContractVersion" not in _inner(payload, "statusJson", "statusJsonSha256"),
+                 "PG statusにはwire3が必要です")
         state = _status(_inner(payload, "statusJson", "statusJsonSha256"), "Running")
         _require(state["payload"]["owner"] == payload["owner"]
                  and state["payload"]["management"] == payload["management"], "BOUNDのowner/bindingが一致しません")
@@ -226,14 +231,24 @@ def _validate_v1_message(value):
         _integer(payload["registryRevision"])
     elif phase == "SAVE_REQUESTED":
         requested = _inner(payload, "requestJson", "requestSha256")
-        _fields(requested, {"status"})
+        if "storageContractVersion" in requested:
+            _require(postgresql, "PG保存要求にはwire3が必要です")
+            from .postgresql_wire import requested as pg_requested
+            pg_requested(requested)
+        else:
+            _fields(requested, {"status"})
         state = _status(requested["status"], "ManagedSaveRequested")
         _require(state["payload"]["management"] == payload["management"], "Requestedのbindingが一致しません")
     elif phase == "COMPLETION":
         _hash(payload["requestSha256"])
         completion = payload["completion"]
         _fields(completion, {"request", "snapshotId", "registryRevision", "acceptance", "drain", "pendingCount", "writers"})
-        _fields(completion["request"], {"status"})
+        if "storageContractVersion" in completion["request"]:
+            _require(postgresql, "PG保存台帳にはwire3が必要です")
+            from .postgresql_wire import requested as pg_requested
+            pg_requested(completion["request"])
+        else:
+            _fields(completion["request"], {"status"})
         _status(completion["request"]["status"], "ManagedSaveRequested")
         _text(completion["snapshotId"])
         _integer(completion["registryRevision"])
@@ -327,7 +342,6 @@ def correlate_binding(frame: bytes, descriptor_raw: bytes, *, owner: dict, manag
 
 def _correlate_binding_value(message, descriptor_raw, *, owner, management):
     descriptor = decode_descriptor(descriptor_raw)
-    _require(descriptor["version"] == 1, "PGの起動後Data相関はS4まで受け付けません")
     _require(message["type"] == "request" and message["phase"] in {"BOUND", "STOP_BLOCK", "SAVE_REQUESTED"},
              "GRANT後のrequestが必要です")
     _identity(owner)
@@ -343,6 +357,11 @@ def _correlate_binding_value(message, descriptor_raw, *, owner, management):
         _require(state["payload"]["owner"] == owner and state["generation"] == descriptor["generationId"]
                  and state["paths"]["worldRoot"] == descriptor["worldRoot"]
                  and state["paths"]["shopDirectory"] == descriptor["shopDirectory"], "Dataのowner/世代/pathが一致しません")
+        if descriptor["version"] == 2:
+            _require(state.get("postgresql", {}).get("status", {}).get("state", {}).get("binding") == descriptor["database"],
+                     "PG descriptorとData bindingが一致しません")
+        else:
+            _require("postgresql" not in state, "旧descriptorへPG statusは渡せません")
     return message
 
 
@@ -478,7 +497,7 @@ def _decode_profile_frame(frame, version):
         _fields(payload, {"requestBodySha256", "code", "outcome"})
     else:
         _fields(payload, PAYLOAD_FIELDS[phase] | _V2_EXTRA.get(phase, set()))
-    _validate_v1_message(_v2_projection(value))
+    _validate_v1_message(_v2_projection(value), postgresql=version == 3)
     if kind != "error" and phase in _V2_EXTRA:
         _hash(payload["profileEvidenceSha256"])
         if phase in {"HELLO", "BOUND"}:
@@ -522,19 +541,26 @@ def _profile_context(context, version=2):
     _canonical_uuid(descriptor["generationId"])
     _profile_inventory(context["expectedEvidence"])
     if descriptor["version"] == 2:
-        _require([item["id"] for item in context["expectedEvidence"]["nativeSources"]] == ["jna"],
-                 "PG承認に旧SQLite native証拠は使用できません")
+        if context["expectedEvidence"]["platform"]["os"] == "Windows":
+            from .postgresql_native import require_jna
+            require_jna(context["expectedEvidence"])
     _require(all(context["owner"][k] == descriptor["controller"][k] for k in ("hostHash", "bootId")),
              "MとPのhost/bootが一致しません")
     return descriptor, raw
 
 
-def _evidence_context(evidence, context, descriptor, descriptor_raw):
+def _evidence_context(evidence, context, descriptor, descriptor_raw, version):
     _require(evidence["descriptorSha256"] == sha256(descriptor_raw)
              and _same_json(evidence["owner"], context["owner"])
              and all(evidence[k] == descriptor[k] for k in ("runtimeManifestHash", "runtimeRunId", "startNonce"))
-             and all(_same_json(evidence[k], v) for k, v in context["expectedEvidence"].items()),
+             and all(_same_json(evidence[k], v) for k, v in context["expectedEvidence"].items()
+                     if version != 3 or k != "nativeSources"),
              "P正本と証拠が一致しません")
+    if version == 3:
+        allowed = {item["id"]: item for item in context["expectedEvidence"]["nativeSources"]}
+        _require(bool(evidence["nativeSources"]) and all(
+            item == allowed.get(item["id"]) for item in evidence["nativeSources"]),
+            "native証拠が独立許可集合に含まれていません")
 
 
 def correlate_grant_v2(hello_frame: bytes, grant_frame: bytes, context: dict) -> dict:
@@ -554,7 +580,7 @@ def _profile_grant(hello_frame, grant_frame, context, version):
              and response["descriptorSha256"] == sha256(raw)
              and _same_json(response["payload"]["management"], context["management"]), "同じP正本へのGRANTが必要です")
     hello = _decode_profile_frame(hello_frame, version)
-    _evidence_context(_profile_evidence(hello["payload"]["profileEvidenceJson"].encode("utf-8")), context, descriptor, raw)
+    _evidence_context(_profile_evidence(hello["payload"]["profileEvidenceJson"].encode("utf-8")), context, descriptor, raw, version)
     return response
 
 
@@ -578,9 +604,14 @@ def _profile_binding(frame, context, pre_evidence_json, version):
         pre = _profile_evidence(pre_evidence_json.encode("utf-8"))
         bound = _profile_evidence(message["payload"]["profileEvidenceJson"].encode("utf-8"))
         _require(pre["checkpoint"] == "PRE_ADMISSION", "元PRE checkpointが必要です")
-        _evidence_context(pre, context, descriptor, raw)
-        _evidence_context(bound, context, descriptor, raw)
-        _require(_same_json(dict(pre, checkpoint="BOUND"), bound), "PREから不変証拠が変わりました")
+        _evidence_context(pre, context, descriptor, raw, version)
+        _evidence_context(bound, context, descriptor, raw, version)
+        before = dict(pre, checkpoint="BOUND")
+        after = dict(bound)
+        if version == 3:
+            before.pop("nativeSources")
+            after.pop("nativeSources")
+        _require(_same_json(before, after), "PREから不変証拠が変わりました")
     return message
 
 

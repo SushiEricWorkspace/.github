@@ -108,7 +108,7 @@ class StartupTests(unittest.TestCase):
         stack.enter_context(patch.object(startup, "time", SimpleNamespace(monotonic=lambda: 0.0)))
         self.bundle_validator = stack.enter_context(patch.object(startup, "validate_bundle_managed_launch"))
         stack.enter_context(patch.object(startup, "regular_bytes", return_value=self.manifest_raw))
-        stack.enter_context(patch.object(startup, "verify_bundle", return_value={"artifactId": self.run["artifactId"],
+        stack.enter_context(patch.object(startup, "verify_bundle", return_value={"schemaVersion": 2, "artifactId": self.run["artifactId"],
             "files": [{"path": "launch/managed-server-candidate.json", "size": len(self.profile), "sha256": wire.sha256(self.profile)}]}))
         self.spies = {}
         for obj, name in [(socket, "socket"), (socket, "create_connection"), (subprocess, "Popen"), (subprocess, "run"),

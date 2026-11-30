@@ -91,7 +91,7 @@ class _Startup:
     def _row(self, connection, token, context, revision, published=None):
         row = dict(self.registry._instance(connection, token["instanceId"]))
         self.registry._token(row, token)
-        descriptor, raw = wire._profile_context(context)
+        descriptor, raw = wire._profile_context(context, self.version)
         record = connection.execute("SELECT record FROM runs WHERE id=?", (row["run_id"],)).fetchone()
         require(record is not None, "PROOF_REQUIRED", "Pのrun正本がありません")
         run = json.loads(record[0])
@@ -147,7 +147,8 @@ class _Startup:
         validate_managed_launch(_read_managed_profile(profile_raw), launch_context, observed)
         bundle = Path(launch_context["bundle"])
         manifest = verify_bundle(bundle)
-        require(any(item["path"] == "launch/managed-server-candidate.json" and item["sha256"] == wire.sha256(profile_raw)
+        candidate = "launch/managed-postgresql-candidate.json" if manifest["schemaVersion"] == 3 else "launch/managed-server-candidate.json"
+        require(any(item["path"] == candidate and item["sha256"] == wire.sha256(profile_raw)
                     and item["size"] == len(profile_raw) for item in manifest["files"]),
                 "PROFILE_MISMATCH", "bundleのcandidate原bytesと明示profileが一致しません")
         manifest_hash = wire.sha256(regular_bytes(bundle / "runtime.json"))
@@ -205,6 +206,9 @@ class _Startup:
             session["request"] = session["hello"] = hello
             grant_frame = _reply(hello, context, "GRANT")
             self.grant(hello, grant_frame, context)
+            pg = self.runtime.postgresql.get(token["instanceId"])
+            if pg is not None:
+                pg.grant(token, context, deadline, verify=lambda connection: self._row(connection, token, context, revision)[3])
             self._save(token, context, revision, hello, grant_frame, deadline)
             require(time.monotonic() < deadline, "START_TIMEOUT", "GRANT送信前に起動期限を超過しました")
             require(channel.send_frame(grant_frame, deadline) == len(grant_frame),

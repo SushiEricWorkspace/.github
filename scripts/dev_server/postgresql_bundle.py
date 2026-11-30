@@ -8,7 +8,7 @@ from .build_inputs import canonical, digest, regular_bytes
 from .contracts import ContractError, validate_relative_path
 
 
-MOD_COMMIT = "667d858c4f4388156daf042421a2f4f7a1033db1"
+MOD_COMMIT = "21c874e7172ff9486a8e472c5c448c8ffeece49d"
 INPUTS_SHA256 = "8660ee977f3b3b435881f0326942b8fd01aebd93412b9e3fc6760fb08ebb65d2"
 SOURCE_INPUTS = "gradle/postgresql-release-inputs.json"
 BUNDLE_INPUTS = "inputs/postgresql-release-inputs.json"
@@ -134,7 +134,9 @@ def _verify_mod_outputs(root, manifest):
 
 
 def _verify_launch_inputs(root, manifest, launch, dependencies):
-    audited = {_path_key(entry["file"]) for entry in dependencies}
+    from .generated_resources import verify_generated_resources
+    generated = verify_generated_resources(root, manifest, launch, dependencies)
+    audited = {_path_key(entry["file"]) for entry in dependencies} | {_path_key(path) for path in generated}
     files = {_path_key(entry["path"]) for entry in manifest["files"]}
     directories = _verify_mod_outputs(root, manifest)
     separator = ";" if launch["platform"] == "Windows" else ":"
@@ -173,6 +175,13 @@ def verify_postgresql_bundle(root, manifest, lock):
     launch = json.loads(regular_bytes(root / "launch/profiles.json"))
     profiles = launch["profiles"]
     _verify_launch_inputs(root, manifest, launch, dependencies)
+    pg_property = "-Dsushieric.postgresql.settings="
+    _require([arg for arg in profiles["gameTest"]["jvmArgs"] if arg.startswith(pg_property)]
+             == [pg_property + "${run}/postgresql.json"], "GameTestのPG設定slotが一致しません")
+    _require(not any(arg.startswith(pg_property) for arg in profiles["server"]["jvmArgs"]),
+             "通常exportにGameTest PG設定を混在できません")
+    from .postgresql_native import verify_native
+    verify_native(root, dependencies, launch["platform"], launch["machine"])
     _require(manifest["launch"] == {key: profiles["server"][key] for key in ("mainClass", "classpath", "jvmArgs")},
              "runtimeとserver profileが一致しません")
     for name in ("dataModelCoordinate", "combatCoreCoordinate"):

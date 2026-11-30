@@ -1,6 +1,6 @@
 # PG参照・承認profileと秘密slot（S2）
 
-正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `667d858c4f4388156daf042421a2f4f7a1033db1`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
+正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `3d4b28b65b7b565b37bec00316914aa64029166b`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
 
 ## 非秘密参照
 
@@ -16,7 +16,7 @@ settingsはDataの公開`PostgresOfflineLookupSettings` format 1をそのまま�
 
 PGの`freeze --managed-profile PROFILE`はv2だけを`launch/managed-postgresql-candidate.json`へ保存する。候補は実exportのclasspath・JVM引数・DLI/remapに一致する必要がある。候補なしのfreezeも可能。旧runtimeへv2、PGへv1、旧候補の混入は拒否する。候補収録は承認や起動許可ではない。
 
-固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `07a46b5c84a8003d4c191e08b9a0ad45f7d57f640922cf0cafd11d06281e4faf`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3、nativeSourcesはJNAのみ。旧GRANT/wire2承認を流用しない。起動後BOUND/SAVEのPG Data相関はS4まで明示拒否する。
+固定Modの`mod-control-vectors-v3-pg.json`を原文で収録し、LF原本SHA-256 `586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e`で照合する。Windows/Darwinのdescriptor/settings/profileとPRE/GRANTを消費する。PGはwire3で、旧GRANT/wire2承認を流用しない。S4作業中のBOUND/SAVE相関はこの固定vectorを検証する。WindowsのnativeSourcesは固定Modの全module FILE集合を正本とする。S4では後述する固定JNAと独立JDK閉包に承認を結ぶ。M実測から期待配列を生成しない。macOSの実native承認は未対応として通常PG承認入口で拒否する。
 
 ## 作用前受付API
 
@@ -44,3 +44,64 @@ S2は接続注入の受付と秘密slotの保持まで。JDBCの構築・接続�
 snapshot由来restore/reset/templateとPGのlaunch_command/旧C/W/Host実行の拒否は維持する。#54媒体と#64の単一H限定entrypoint・認証生成/監督を実装しない。
 
 Windows nativeではACL・親directory・hardlink・保持中の書込み/rename拒否を検証する。macOSのowner/mode/拡張ACL分岐はWindows上のfakeで検証し、macOS実fd/ACL・実認証・実P/Mは未検証として残す。fakeの認証失敗例外は保持資源の解放だけを確認し、実PG認証成功/失敗の代用にしない。
+
+
+## S4作業中のWindows固定native
+
+JNA 5.17.0の `com/sun/jna/win32-x86-64/jnidispatch.dll` を `native/jna/win32-x86-64/jnidispatch.dll` へ収録し、SHA-256 `5a7ff949f6d93d86491eb5b26b1cfc60051168a60622650224b89995ac420023` と元JAR/resourceを検証する。Windows PG candidateには次の3引数を要求する。
+
+```text
+-Djna.boot.library.path=runtime/native/jna/win32-x86-64
+-Djna.nosys=true
+-Djna.noclasspath=true
+```
+
+固定cwdはgeneration root、bundleはそのruntime directoryなので、boot pathはtokenなしの相対literalで表現できる。Modの未知propertyにtokenを増やさない。nosys/noclasspathは他のnative探索・classpathからの再展開を止める。java.io.tmpdirは従来どおりrun専有privateTmpとする。動作は[固定JNAの公式説明](https://java-native-access.github.io/jna/5.17.0/javadoc/com/sun/jna/Native.html)・bytecodeと専用JVMで照合した。JNAがprivateTmpに空directoryを作る場合も、そこからDLLを使うことは認めない。
+
+candidateのJVM引数は実exportを保つ。値なしの `-Dkey` だけはJVM上同じ空値である `-Dkey=` に明示し、Modの固定property構文へ揃える。任意property・boot pathへの変更を許可する正規化ではない。
+
+Windows freezeはDLL・JDK・独立観測helper sourceを収録し、native観測は実行しない。閉包は凍結後に生成する外部の独立承認入力である。helperは固定Mainのworld準備前公開前処理・本人確認・ACL読取/network初期化までを独立に再現する。DLL filename列挙のpreloadやM観測配列のコピーは行わない。生成時には16GiB/100GiB確認と、今回のWindhawk除外済み連絡が必要となる。Minecraft server main・M制御入口・PGは観測helperで起動しない。
+
+閉包は承認itemの `nativeClosure` に `version=2/platform/images/unapproved` として渡す。itemの既存artifactId/runtimeManifestHash、承認file全体の独立hash・private読取・P寿命でのdeepcopyに束縛する。bundleへ閉包を追記せず、MのPRE/BOUND配列から作らない。閉包なしでは完全bundleでもM承認を拒否する。
+
+観測sourceは固定JDK、固定JNA、実System32、限定WinSxSと下記Defender platformに限定する。分類不能moduleはunapprovedへpath/理由だけを記録し、承認画像には含めない。外部FILEをOS sourceと宣言する入力は拒否する。世代配置後に `expected_native(bundle, nativeClosure)` で各FILEを親handleと共に読み、固定bytesと配置先volume/file IDから期待集合を構成する。独立承認itemのnativeSourcesはこの集合と完全一致する必要がある。JNAというID名だけでは承認しない。閉包外の旧SQLite nativeも期待集合・実測双方で拒否する。
+
+画像FILEのOS依存には複数hardlinkがあるため、その読取だけは既存transportのmetadata検査にimage modeを使う。秘密・control fileの単一link/DACL条件は維持する。macOSの実PG native承認は未対応である。
+
+## S4のGameTest設定slot
+
+固定ModのgameTest exportにある `-Dsushieric.postgresql.settings` は、宣言された絶対runDirectoryの直下 `postgresql.json` と一致する場合だけ `-Dsushieric.postgresql.settings=${run}/postgresql.json` に分類する。重複・別root・sibling・相対path・traversal・未知token・通常server/旧layoutへの混入は拒否する。propertyを削除せず、元設定fileの内容は読取もbundle収録も行わない。
+
+この変換は実行許可ではない。元の限定PG fixture準備を代行せず、frozen GameTestの汎用launch入口はPG start gateで拒否を維持する。設定fileの存在だけを、限定PG準備・接続・正常保存の証拠へ読み替えない。今回の実M受入対象は通常NEW_GAME serverである。
+
+## S4の世代とCONNECT
+
+P内部で `RuntimeControl.configure_postgresql(instance, backend, game_profile, capacity_approval=..., prepare_timeout_seconds=...)` を登録する。backend・game profile・容量承認・期限は管理要求から受け取らず、運用者の独立入力とする。値の既定化は行わない。
+
+prepareはS3のCOMPLETED NEW_GAME receiptと元token、request/capacity hash、正確なDB/generation予約集合から開始する。I/OはRegistry tx外で行い、元lease/epoch/run/generation、prepare/割当fingerprint、receipt・予約集合を切替前後に照合する。成功でgeneration予約だけを消費し、DB予約と不変receiptを保持する。応答喪失・途中変更ではtarget/記録を残してRECOVERY_REQUIREDとし、自動再実行しない。
+
+startは公開Dataの所有lock/正常記録、元DB OID/owner/tablespace/cluster、容量の現在量と確認期限を再照合する。認証済みHELLO後に既存startup guardで元start fingerprint・artifact予約・writer drain・gateを前後検査し、元DBをtx内でも照合してCONNECTを解放する。attempt/confirmedをrun control leafへ記録し、SQL結果不明や記録後の失敗を未適用として再送しない。CONNECTが確定したか不明なtargetも削除せず保持する。
+
+停止の閉門と正常保存の読戻しは元DB/run/gate/期限へ結ぶ。容量承認の期限切れで既存Mの安全な停止を妨げず、公開正常保存記録の元save requestを保持sessionの原文へ一致させる。新規開始は容量確認の有効期限内だけ許可し、確認書の差替え/再発行機能は追加しない。
+
+Windhawk除外済みの連絡後に独立閉包を再生成し、実P/Mのprepare/start/保存/停止/再起動・live writer/dirty拒否を受け入れる。設定変更・停止・他者processへの作用は行わない。
+
+
+### Windows side-by-side assemblyの独立承認
+
+System32の許可条件は維持し、実GetWindowsDirectoryW配下WinSxSのassembly directory直下FILEだけをwindows-sxs出典で個別記録する。directory名のarch/name/publicKeyToken/versionを同名Manifests manifestのidentityと照合し、manifest hashとnativeの正規path/SHA-256/volume ID/FILE IDを閉包へ束縛する。WinSxS全体・directory・wildcardやfilenameだけの許可は行わない。MのFILE集合は独立期待値と完全一致を要求する。OS更新でassembly versionが変われば閉包の再承認が必要になる。
+
+Java builtinの独立期待値は正式bundleのjdk/release由来完全version・java/release hash・固定homeへ結ぶ。codeSourcesはjava-runtime/java/java-homeの予約tuple、Java modは当該feature版とsourceIds=[java-runtime]だけを要求し、別JDK・予約値流用・他modへの混在を拒否する。実Mの観測配列を期待値へコピーしない。
+
+## wire3 native許可リストとDefender出典
+
+wire3のPRE_ADMISSION・BOUNDのnativeSourcesは各々非空で、独立expectedEvidence.nativeSourcesの部分集合を要求する。id/origin/identityの全fieldが一致し、両側のid重複は拒否する。期待集合の余剰と両checkpoint間のnative集合の増減だけを許し、他fieldとPRE/BOUNDの不変は完全一致を維持する。wire2は従来の完全一致である。Darwin vectorのpure照合は実起動承認ではなく、DarwinのPG native実承認は引き続き拒否する。
+
+DefenderはSHGetKnownFolderPath(FOLDERID_ProgramData)の実root直下Microsoft/Windows Defender/Platform/<単一version directory>/の直下通常FILEだけをwindows-defender出典として許す。reparse・複数hardlink・ProgramDataと別volume・下位directory・他製品を拒否し、個別path/SHA-256/volume/FILE identityを承認itemのartifact/manifest hashへ結ぶ。更新でpath/hash/FILEが変われば再承認が必要で、自動追随しない。System32条件は緩めず、Windhawk等の出典外moduleは承認しない。
+
+独立閉包形式はunapproved監査欄を持つversion 2へ更新した。旧未公開preview承認recordは流用せず再生成する。未承認moduleを実Mが読み込めば部分集合違反で拒否する。新vectorのnativeAllowlistRejectionsも両checkpointで検証する。
+
+独立承認fileは閉包と全sourceを含むため、ローカルIPCの64KiBとは別に既存wire3 bodyと同じ4MiBまでを同handle/private/hash検査で読む。通常IPCの上限は変えない。
+
+
+PG管理停止はSTOP_BLOCK受信後600秒を上限とし、固定Modの前置境界240秒・保存finish240秒と終了確認の余裕を含める。呼出元のtimeoutSecondsやGame退出の元期限が短ければ、その期限を上限とする。起動待ちは300秒であり、Mod起動の共有240秒にJVM前処理の余裕を含める。期限超過を正常停止として扱わない。
