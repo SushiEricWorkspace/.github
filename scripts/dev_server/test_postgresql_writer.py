@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from .contracts import ContractError
 from .database_adapter import verify_host_adapter
-from .postgresql_writer import MAIN, writer_command
+from .postgresql_writer import writer_command
 from . import test_postgresql_bundle, test_runtime_bundle
 
 
@@ -27,7 +27,9 @@ class PostgresqlWriterTests(unittest.TestCase):
         command = writer_command(self.bundle, self.settings)
         java = self.bundle / "jdk/bin" / ("java.exe" if os.name == "nt" else "java")
         self.assertEqual([str(java), "-cp", os.pathsep.join(str((self.bundle / name).absolute())
-                         for name in host["classpath"]), MAIN, "--settings", str(self.settings)], command)
+                         for name in host["classpath"]),
+                         "io.github.sushiericworkspace.sushiericdatamodel.database.host.PostgresWriterCli",
+                         "--settings", str(self.settings)], command)
         self.assertEqual("io.github.sushiericworkspace:sushieric-datamodel-host-adapter:0.4.0", host["coordinate"])
         self.assertFalse((self.bundle / "adapter/offline-controller").exists())
         self.assertFalse(self.settings.exists())
