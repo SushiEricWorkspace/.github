@@ -27,7 +27,8 @@ def _file(path: Path) -> dict:
             and (before.st_size, before.st_mtime_ns)
             == (opened.st_size, opened.st_mtime_ns)
             == (held.st_size, held.st_mtime_ns)
-            == (after.st_size, after.st_mtime_ns),
+            == (after.st_size, after.st_mtime_ns)
+            and opened.st_ctime_ns == held.st_ctime_ns and before.st_ctime_ns == after.st_ctime_ns,
             "PROOF_MISMATCH", "読取中にファイルが変更されました")
     return {"type": "file", "sha256": sha256, "bytes": after.st_size}
 
@@ -35,29 +36,50 @@ def _file(path: Path) -> dict:
 def _inventory(root: Path, *, world=False, excluded_shop: Path | None = None) -> dict:
     entries = {}
     identities = set()
+    directories = {}
+
+    def child_identity(info):
+        return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
     def fail(error):
         raise error
 
-    before = root.stat()
     for directory, dirs, names in os.walk(root, followlinks=False, onerror=fail):
-        plain_path(Path(directory))
+        directory = Path(directory)
+        plain_path(directory)
+        before = directory.stat()
+        require(stat.S_ISDIR(before.st_mode), "PROOF_MISMATCH", "列挙中にdirectoryの型が変更されました")
+        children = {}
+        for name in [*dirs, *names]:
+            path = directory / name
+            if path != excluded_shop:
+                plain_path(path)
+                absolute_path("C:/snapshot/" + path.relative_to(root).as_posix())
+            children[name] = child_identity(path.lstat())
+        require(all(stat.S_ISDIR(children[name][2]) for name in dirs)
+                and all(not stat.S_ISDIR(children[name][2]) for name in names),
+                "PROOF_MISMATCH", "列挙した子の型が変更されました")
+        directories[directory] = (before, children)
         for name in sorted([*dirs, *names]):
-            path = Path(directory) / name
-            plain_path(path)
-            relative = path.relative_to(root).as_posix()
-            absolute_path("C:/snapshot/" + relative)
-            identity = unicodedata.normalize("NFC", relative).casefold()
-            require(identity not in identities, "UNSUPPORTED_FILE", "媒体内のパス表記が衝突しています")
-            identities.add(identity)
+            path = directory / name
             if path == excluded_shop:
                 dirs.remove(name)
                 continue
+            relative = path.relative_to(root).as_posix()
+            identity = unicodedata.normalize("NFC", relative).casefold()
+            require(identity not in identities, "UNSUPPORTED_FILE", "媒体内のパス表記が衝突しています")
+            identities.add(identity)
             if world and relative == "sushieric/db-access.lock":
                 continue
             entries[relative] = {"type": "directory"} if path.is_dir() else _file(path)
-    plain_path(root)
-    require(os.path.samestat(before, root.stat()), "PROOF_MISMATCH", "媒体rootが差し替えられました")
+    for directory, (before, children) in directories.items():
+        plain_path(directory)
+        after = directory.stat()
+        require(stat.S_ISDIR(after.st_mode) and os.path.samestat(before, after),
+                "PROOF_MISMATCH", "列挙後にdirectoryが差し替えられました")
+        actual = {path.name: child_identity(path.lstat()) for path in directory.iterdir()}
+        require(actual == children, "PROOF_MISMATCH", "列挙後にdirectoryの子集合・型・実体が変更されました")
     return entries
 
 

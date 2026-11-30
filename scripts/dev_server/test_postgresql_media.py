@@ -237,6 +237,70 @@ class SnapshotFilesTests(unittest.TestCase):
         with patch.object(postgresql_media.os, "fstat", side_effect=different_ctime):
             self.verify()
 
+    def test_file_added_after_parent_enumeration_is_rejected(self):
+        original = hashlib.file_digest
+        changed = False
+        def added(reader, algorithm):
+            nonlocal changed
+            result = original(reader, algorithm)
+            if Path(reader.name).name == "level.dat" and not changed:
+                (self.world / "late-file").write_bytes(b"late")
+                changed = True
+            return result
+        with patch("dev_server.postgresql_media.hashlib.file_digest", side_effect=added):
+            with self.assertRaisesRegex(RegistryError, "子集合"):
+                self.verify()
+        self.assertEqual((self.world / "late-file").read_bytes(), b"late")
+
+    def test_visited_directory_replaced_with_file_is_rejected(self):
+        original = os.walk
+        changed = False
+        def replaced(root, **kwargs):
+            nonlocal changed
+            for item in original(root, **kwargs):
+                yield item
+                if Path(item[0]) == self.world / "empty" and not changed:
+                    (self.world / "empty").rmdir()
+                    (self.world / "empty").write_bytes(b"now-file")
+                    changed = True
+        with patch("dev_server.postgresql_media.os.walk", side_effect=replaced):
+            with self.assertRaisesRegex(RegistryError, "子集合|directory"):
+                self.verify()
+        self.assertTrue((self.world / "empty").is_file())
+
+    def test_same_size_update_with_restored_mtime_during_read_is_rejected(self):
+        original = hashlib.file_digest
+        changed = False
+        path = self.world / "level.dat"
+        before = path.stat()
+        def updated(reader, algorithm):
+            nonlocal changed
+            result = original(reader, algorithm)
+            if Path(reader.name) == path and not changed:
+                path.write_bytes(b"x" * len(self.data))
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                changed = True
+            return result
+        with patch("dev_server.postgresql_media.hashlib.file_digest", side_effect=updated):
+            with self.assertRaisesRegex(RegistryError, "読取中"):
+                self.verify()
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(path.stat().st_size, before.st_size)
+        self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.plan["worldFiles"]["level.dat"]["sha256"])
+
+    def test_excluded_shop_name_does_not_collide_with_world_names(self):
+        excluded = self.world / "NFC-e\u0301"
+        self.shop.rename(excluded)
+        self.shop = excluded
+        included = self.world / "NFC-é"
+        if included.exists():
+            self.skipTest("このFSでは正規化別名を別directoryとして作れません")
+        included.mkdir()
+        self.plan["worldFiles"][included.name] = {"type": "directory"}
+        self.verify()
+        self.assertNotIn(excluded.name, self.plan["worldFiles"])
+        self.assertEqual((excluded / "shop.yml").read_bytes(), b"shop-data")
+
     def test_read_failure_retains_source_and_produces_no_completion(self):
         with patch("dev_server.postgresql_media.hashlib.file_digest", side_effect=OSError("読取失敗")):
             with self.assertRaisesRegex(OSError, "読取失敗"):
