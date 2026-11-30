@@ -8,4 +8,4 @@ Pは運用者登録から設定のACL・原文hash・binding・接続先・secre
 
 HostはOpenでOS world lockを取り、idleを含めClose/EOFまで保持する。同じHへRead/Editを直列に渡し、SAVEDはDBと既存journal/fileの完成結果として扱う。各Edit後のJVM exitを要求しない。UNKNOWNや応答喪失後はEditを再送せず、元ID/hashの公開read-only lookupで照合する。CLOSED/exit0だけで保存成功やsnapshot適格を認定しない。
 
-S1で実装したのは固定起動選択だけである。Pのsession管理、実編集・start競合、Manager実結合、切断/再起動の再照合、旧C/W・pin・recoverの除去、両OS受入は後続スライスで行う。異常snapshot復旧は#54の確定媒体へ接続し、本moduleで媒体を実装しない。[実装計画](../../GITHUB-64B/PLAN.md)を参照する。
+S1で実装したのは固定起動選択だけである。Pのsession管理、実編集・start競合、Manager実結合、切断/再起動の再照合、旧C/W・pin・recoverの除去、両OS受入は後続スライスで行う。異常snapshot復旧は#54の確定媒体へ接続し、本moduleで媒体を実装しない。
