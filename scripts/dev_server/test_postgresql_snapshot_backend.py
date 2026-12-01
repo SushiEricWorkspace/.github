@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -157,6 +158,45 @@ class SnapshotBackendTests(unittest.TestCase):
         process.stdin.close.assert_called()
         self.assertTrue(process.stdout.closed)
         self.assertFalse(any(reader.is_alive() for reader in self.snapshot.readers))
+
+    def test_posix_session_sets_private_child_mask(self):
+        from . import postgresql_snapshot_backend as module
+        plan = canonical(dict(worldFiles={}, shopFiles={}))
+        process = self.process(plan + b"\n{}\n{}\n")
+        session = self.session(process)
+        posix = SimpleNamespace(**dict(vars(os), name="posix"))
+        with patch.object(module, "os", posix), patch.object(self.snapshot, "_verify"), session:
+            self.assertEqual(0o077, subprocess.Popen.call_args.kwargs["umask"])
+            self.snapshot.complete("f" * 64, deadline=self.deadline)
+
+    @unittest.skipIf(os.name == "nt", "POSIX子processの実生成権限を検証します")
+    def test_helper_metadata_is_private_under_parent_umask_022(self):
+        launch = subprocess.Popen
+        plan = canonical(dict(worldFiles={}, shopFiles={}))
+        session = self.session(self.process(b""))
+        (self.media / ".snapshot-operation/plan.json").unlink()
+        (self.media / ".snapshot-operation").rmdir()
+        before = os.umask(0o022)
+        self.addCleanup(os.umask, before)
+        code = (
+            "from pathlib import Path; import sys; "
+            "root=Path(sys.argv[1]); plan=sys.argv[2].encode(); "
+            "operation=root/'.snapshot-operation'; operation.mkdir(); "
+            "(operation/'plan.json').write_bytes(plan); "
+            "print(plan.decode(),flush=True); "
+            "assert sys.stdin.buffer.readline().startswith(b'complete '); "
+            "(root/'manifest.json').write_bytes(b'{}'); "
+            "sys.stdout.buffer.write(b'{}\\n{}\\n'); sys.stdout.buffer.flush(); "
+            "assert sys.stdin.buffer.readline()==b'close\\n'"
+        )
+        def helper(argv, **kwargs):
+            return launch([sys.executable, "-B", "-c", code, str(self.media), plan.decode()], **kwargs)
+        with patch("dev_server.postgresql_snapshot_backend.subprocess.Popen", side_effect=helper), session:
+            self.assertEqual(0o700, (self.media / ".snapshot-operation").stat().st_mode & 0o777)
+            self.assertEqual(0o600, (self.media / ".snapshot-operation/plan.json").stat().st_mode & 0o777)
+            self.snapshot.complete("f" * 64, deadline=self.deadline)
+            self.assertEqual(0o600, (self.media / "manifest.json").stat().st_mode & 0o777)
+        self.assertEqual(0o022, os.umask(0o022))
 
     def test_lost_complete_response_is_not_retried(self):
         plan = canonical(dict(worldFiles={}, shopFiles={}))

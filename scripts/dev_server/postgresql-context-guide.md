@@ -1,6 +1,6 @@
 # PG参照・承認profileと秘密slot（S2）
 
-正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `2335dc115cdee834a287bf8b6663ff29bdfda14d`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
+正本は.github#148の2026-11-26案Bコメント、#147のDESIGN §11〜14、固定DataModel 0.4.0とMod `9ba5ae3a8ca5c17228a7cc4b155226281a68fb86`。運用port、deployment、DB/role名、secret/passfile配置、TLSは必須の独立入力とし、fixtureの値を既定値へ転用しない。
 
 ## 非秘密参照
 
@@ -108,7 +108,7 @@ PG管理停止はSTOP_BLOCK受信後600秒を上限とし、固定Modの前置�
 
 ## Darwin arm64の独立native承認
 
-固定Modは2335dc115cdee834a287bf8b6663ff29bdfda14dを使う。固定JNA 5.17.0の
+固定Modは9ba5ae3a8ca5c17228a7cc4b155226281a68fb86を使う。固定JNA 5.17.0の
 com/sun/jna/darwin-aarch64/libjnidispatch.jnilibをnative/jna/darwin-aarch64へ収録し、
 SHA-256 70c9af22ba3ce12128881b4654422ce69a6f96fc238333731cf718601b536245と元JARを照合する。
 PG候補はjna.boot.library.path=runtime/native/jna/darwin-aarch64、jna.nosys=true、

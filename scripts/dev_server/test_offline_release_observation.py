@@ -285,10 +285,15 @@ class ReleaseObservationTests(unittest.TestCase):
     def test_same_observation_concurrently_commits_one_record(self):
         self.failed();original=self.c._verify_close_binding;barrier=threading.Barrier(2)
         def observed(deadline):original(deadline);barrier.wait(5)
-        with patch.object(self.c,'_verify_close_binding',side_effect=observed):
+        with patch.object(self.c,'_verify_close_binding',side_effect=observed), \
+             patch.object(runtime_control,'time',SimpleNamespace(monotonic=lambda:self.f.clock,sleep=time.sleep)):
             with ThreadPoolExecutor(max_workers=2) as executor:
                 first=executor.submit(self.observe);second=executor.submit(self.observe)
-                self.assertEqual(first.result(10),second.result(10))
+                try:
+                    self.assertEqual(first.result(10),second.result(10))
+                except BaseException:
+                    self.f.clock=20
+                    raise
         self.assertEqual(1,self.count());self.retained()
 
     def test_last_read_exit_resource_change_refuses_return(self):
