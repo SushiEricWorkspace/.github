@@ -1,6 +1,7 @@
 """実write完了通知と元準備packetからの明示close復旧を検証する。"""
 from contextlib import contextmanager
 from pathlib import Path
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -101,6 +102,8 @@ class WriteObservationTests(unittest.TestCase):
 
 class RecordedCloseTests(unittest.TestCase):
     def setUp(self):
+        previous_umask=os.umask(0o077)
+        self.addCleanup(os.umask,previous_umask)
         self.case=checkpoint.CloseCheckpointTests()
         self.addCleanup(lambda:self.assertTrue(self.case.doCleanups()))
         self.case.setUp()

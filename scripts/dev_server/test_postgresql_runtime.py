@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from .build_inputs import canonical, digest, regular_bytes
 from .contracts import ContractError, POSTGRESQL_LAYOUT_ID
+from .local_ipc import make_private
 from .postgresql_allocation import PostgresqlAllocation
 from .postgresql_backend import PostgresqlBackend
 from .registry import RegistryError
@@ -193,6 +194,7 @@ class PostgresqlRuntimeTests(RegistryFixture, unittest.TestCase):
         old.mkdir()
         (old / "retained").write_bytes(b"old-world")
         active.write_bytes(canonical(dict(version=1, generationId="old-generation", artifactId="a"*64)))
+        make_private(active)
         old_raw = active.read_bytes()
         with self.registry.transaction() as c:
             c.execute("UPDATE instances SET generation='old-generation',artifact=?,run_id='old-run',runtime_proof='old-proof',clean_proof='old-clean' WHERE id='persistent-01'", ("a"*64,))

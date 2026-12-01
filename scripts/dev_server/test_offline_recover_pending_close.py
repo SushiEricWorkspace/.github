@@ -3,10 +3,12 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from . import offline_control
+from . import offline_control, runtime_control
 from . import test_offline_finish_close as finished
 from .build_inputs import digest
 from .registry import RegistryError
@@ -243,11 +245,16 @@ class OfflineRecoverPendingCloseTests(unittest.TestCase):
         self.pending();original=self.offline._terminal_resources
         barrier=threading.Barrier(2)
         def observed(*args):original(*args);barrier.wait(5)
-        with patch.object(self.offline,'_terminal_resources',side_effect=observed):
+        with patch.object(self.offline,'_terminal_resources',side_effect=observed), \
+             patch.object(runtime_control,'time',SimpleNamespace(monotonic=lambda:self.f.clock,sleep=time.sleep)):
             with ThreadPoolExecutor(max_workers=2) as executor:
                 first=executor.submit(self.recover)
                 second=executor.submit(self.recover)
-                self.assertEqual(first.result(10),second.result(10))
+                try:
+                    self.assertEqual(first.result(10),second.result(10))
+                except BaseException:
+                    self.f.clock=20
+                    raise
         self.assertEqual(1,self.count());self.base.completed();self.retained()
 
     def trace(self, hook):
