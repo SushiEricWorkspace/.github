@@ -7,7 +7,7 @@
 ## 基準と再利用
 
 - .github: feature/issue-148、起点main `7dcd756327f9f77ea2481d4b058a40e7304f11dc`。引継ぎ済みのremote照合を再利用し、開始時のHEAD/origin/main一致とcleanを確認する。developはない。
-- Mod: `2335dc115cdee834a287bf8b6663ff29bdfda14d`（PR #634のPG bundle受付とPR #635のNO-SOURCE出力実在化）。正式入力正本hashと公開vectorは不変。
+- Mod: `9ba5ae3a8ca5c17228a7cc4b155226281a68fb86`（PR #634〜#642の固定契約とPR #643のDarwin dyld有界再観測）。正式入力正本hashと公開vectorは不変。
 - DataModel/Host: 0.4.0、`aa0a3b7ed4221eae79c82acde15db536620548ca`。
 - Core: 0.2.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
 
