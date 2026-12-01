@@ -20,6 +20,6 @@ timeoutSecondsはpayload直下の正整数。最大は編集open120秒、lookup 
 
 PG shopの汎用write/move/delete/directory操作はRUNNINGでも拒否する。停止中は非shop更新・Management APIも禁止し、OPEN編集接続に限ってcompat/configとitem/ore/recipeの限定bootstrap読取を許可する。lookup専用・UNKNOWN・CLOSEDからは元要求の照合/状態確認/本人closeだけを許す。H資源・CONNECT gate・元Edit結果は独立して記録する。
 
-P内部の承認済み設定は既存`RuntimeControl.configure_postgresql`で登録し、同じRegistryを`supervise(..., registry=registry)`へ渡せる。管理wireからbackendや秘密を登録する入口は設けない。再起動後の一般的なRegistry復旧待ちを、H閉門だけで正常状態へ変更しない。
+P内部の承認済み設定は既存`RuntimeControl.configure_postgresql`でメモリへ登録し、同じRegistryを`supervise(..., registry=registry)`へ渡す。未完了Hが残る停止枠も登録できるが、この登録ではSQLや回収を実行しない。標準Supervisorがsingleton lockを取得し、起動記録を更新した後、IPC要求の受付前に元Hの終端と閉門を確認する。管理wireからbackendや秘密を登録する入口は設けない。再起動後の一般的なRegistry復旧待ちを、H閉門だけで正常状態へ変更しない。
 
 `accept-postgresql-writer.py`は新規の専用PG fixtureと固定配布を使い、連続保存・価格変更時のstock不変・stock変更/移動・履歴/manifest・直接要求拒否・正式lookup・通常ゲームadmissionの別JVM競合を検証する。Minecraft server本体の起動、Manager実画面/結合、OS再起動、異常snapshot復旧の受入とは区別する。snapshot/復元媒体は本moduleで実装しない。

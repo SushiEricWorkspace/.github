@@ -1,9 +1,11 @@
 """実RegistryからPを直接呼び、単一H・非再送・閉門と型付き境界を検証する。"""
 
 from copy import deepcopy
+from contextlib import contextmanager
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -11,9 +13,9 @@ from unittest.mock import patch
 import uuid
 
 from .build_inputs import canonical, digest
-from .postgresql_writer_control import EDIT, PostgresqlWriterControl
-from .registry import RegistryError
-from .supervisor import dispatch, new_request
+from .postgresql_writer_control import PostgresqlWriterControl
+from .registry import Registry, RegistryError
+from .supervisor import dispatch, new_request, supervise
 from . import test_postgresql_runtime as runtime_fixture
 from .test_supervisor import RegistryFixture
 from . import runtime_process
@@ -26,6 +28,10 @@ class WriterTests(RegistryFixture, unittest.TestCase):
     row = runtime_fixture.PostgresqlRuntimeTests.row
 
     def setUp(self):
+        # 容量承認の壁時計を固定し、lease時計と実待機期限は進められるままにする。
+        wall_clock = patch("dev_server.postgresql_runtime.time.time", return_value=time.time())
+        wall_clock.start()
+        self.addCleanup(wall_clock.stop)
         runtime_fixture.PostgresqlRuntimeTests.setUp(self)
         self.prepare()
         self.token["expectedGeneration"] = self.generation
@@ -39,7 +45,7 @@ class WriterTests(RegistryFixture, unittest.TestCase):
                             startMillis=who["startMillis"], cwd=who["cwd"])
         self.binding = {k: v for k, v in self.payload.items() if k not in {"intent", "pid", "startMillis", "cwd"}}
         self.children = []
-        self.fail = None
+        self.failure = None
         fixture = self
 
         class Child:
@@ -52,19 +58,21 @@ class WriterTests(RegistryFixture, unittest.TestCase):
                 self.process = SimpleNamespace(pid=12345, poll=lambda: self.code)
                 fixture.children.append(self)
 
-            def start(self, deadline, *, lookup=False):
+            def start(self, deadline, *, lookup=False, before_create=None):
                 self.lookup = lookup
+                if before_create is not None:
+                    before_create()
                 self.created(dict(pid=12345, ownerGroup="fake"), dict(pid=12345))
                 fixture.assertTrue(fixture.backend.connected)
-                if fixture.fail == "start":
+                if fixture.failure == "start":
                     self.code = 2
                     raise OSError("fixture start failure")
 
             def exchange(self, command, deadline):
                 self.sent.append(deepcopy(command))
-                if fixture.fail == "open" and command["type"] == "open":
+                if fixture.failure == "open" and command["type"] == "open":
                     return canonical(dict(version=1, status="REJECTED"))
-                if fixture.fail == "reply" and command["type"] == "edit":
+                if fixture.failure == "reply" and command["type"] == "edit":
                     raise EOFError("fixture lost reply")
                 request = command.get("request")
                 if command["type"] == "edit":
@@ -97,7 +105,7 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.addCleanup(self.cleanup_writer)
 
     def cleanup_writer(self):
-        self.fail = None
+        self.failure = None
         control = self.registry.writer.postgresql
         for session in list(control.processes):
             with self.registry.transaction(read_only=True) as connection:
@@ -117,7 +125,9 @@ class WriterTests(RegistryFixture, unittest.TestCase):
 
     def host_request(self, kind="edit"):
         operation = str(uuid.uuid4())
-        action = dict(type=EDIT, products=[], directories=[]) if kind == "edit" else dict(type=EDIT.rsplit(".", 1)[0] + ".Products", ids=[])
+        action = (dict(type="io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction.Edit",
+                       products=[], directories=[]) if kind == "edit" else
+                  dict(type="io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction.Products", ids=[]))
         body = dict(version=1, requestId=operation, worldUuid=self.backend.binding["worldUuid"], action=action, deadlineEpochMillis=1)
         with self.registry.transaction(read_only=True) as connection:
             meta = self.registry.writer.postgresql._get(connection, self.payload["sessionId"])
@@ -135,6 +145,243 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.assertEqual(5, len(self.children[0].sent))
         close = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
         self.assertTrue(close["result"]["closed"])
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_formal_edit_discriminator_is_accepted(self):
+        request = canonical(dict(version=1, requestId=str(uuid.uuid4()), worldUuid=self.backend.binding["worldUuid"],
+            action=dict(type="io.github.sushiericworkspace.sushiericdatamodel.database.host.HostAdapterAction.Edit",
+                        products=[], directories=[]))).decode()
+        self.assertEqual(json.loads(request), PostgresqlWriterControl._request(request))
+
+    def test_ssh_failed_open_retains_only_session_binding(self):
+        for failure in ("rejected", "timeout", "eof"):
+            with self.subTest(failure=failure):
+                self.cleanup_writer()
+                self.payload["sessionId"] = str(uuid.uuid4())
+                binding = dict(self.binding, sessionId=self.payload["sessionId"])
+                profile = example_profile("windows" if os.name == "nt" else "macos", "ssh")
+                profile.update(managementRoot=str(self.root), python=sys.executable,
+                               cli=str(Path(__file__).parents[1] / "dev-server.py"))
+                calls = []
+                def call(command, payload, operation):
+                    calls.append((command, deepcopy(payload)))
+                    response = self.invoke(command, payload, operation)
+                    if command == "writer-open" and failure != "rejected":
+                        self.assertTrue(response["ok"], response)
+                        raise TimeoutError("fixture lost Open") if failure == "timeout" else EOFError("fixture lost Open")
+                    return response
+                broker = Broker(self.root, profile, "persistent-01", "pg-open-" + failure, call=call)
+                def send(command, payload):
+                    return broker.execute(dict(version=1, command=command, operationId=str(uuid.uuid4()), payload=payload))
+                self.failure = "open" if failure == "rejected" else None
+                with patch.object(self.registry.writer.postgresql, "_finish", side_effect=TimeoutError("fixture pending")):
+                    response = send("open", dict(binding, intent="edit", timeoutSeconds=30, owner=self.row()["owner"]))
+                self.failure = None
+                self.assertFalse(response["ok"], response)
+                self.assertEqual("UNKNOWN", broker.state)
+                self.assertEqual(1, self.row()["writers"])
+                before = len(calls)
+                self.assertFalse(send("io", dict(request=dict(action="host", kind="edit")))["ok"])
+                self.assertEqual(before, len(calls))
+                checked = send("check", {})
+                self.assertTrue(checked["ok"], checked)
+                closed = send("close", {})
+                self.assertTrue(closed["ok"], closed)
+                self.assertFalse(self.backend.connected)
+                self.assertEqual(0, self.row()["writers"])
+                for command, payload in calls:
+                    if command in {"writer-check", "writer-close"}:
+                        self.assertFalse({"intent", "originalOperationId", "timeoutSeconds"} & payload.keys())
+
+    def test_fresh_registry_registers_before_singleton_boot_recovery(self):
+        self.open()
+        self.children[0].code = 0
+        fresh = Registry(self.root, clock=lambda: self.now)
+        before = list(self.backend.calls)
+        fresh.runtime.configure_postgresql("persistent-01", self.backend, self.backend.game,
+            capacity_approval=self.approval, prepare_timeout_seconds=60)
+        self.assertEqual(before, self.backend.calls)
+        self.assertEqual("READY", self.row()["state"])
+        class Accepted(Exception):
+            pass
+        def accept(**kwargs):
+            self.assertFalse(self.backend.connected)
+            self.assertEqual(0, self.row()["writers"])
+            self.assertEqual("RECOVERY_REQUIRED", self.row()["state"])
+            raise Accepted()
+        @contextmanager
+        def listener(root):
+            yield SimpleNamespace(accept=accept)
+        with patch("dev_server.supervisor.listener", listener), \
+                patch("dev_server.runtime_process.recorded_members", return_value=[]), \
+                patch("dev_server.runtime_process.identity", return_value=None):
+            with self.assertRaises(Accepted):
+                supervise(self.root, registry=fresh)
+        self.registry.writer.postgresql.processes.clear()
+
+    def test_busy_non_h_registry_cannot_register_profile(self):
+        with self.registry.transaction() as connection:
+            connection.execute("UPDATE instances SET writers=1 WHERE id='persistent-01'")
+        try:
+            fresh = Registry(self.root, clock=lambda: self.now)
+            before = list(self.backend.calls)
+            with self.assertRaises(RegistryError) as error:
+                fresh.runtime.configure_postgresql("persistent-01", self.backend, self.backend.game,
+                    capacity_approval=self.approval, prepare_timeout_seconds=60)
+            self.assertEqual("PROFILE_REQUIRED", error.exception.code)
+            self.assertEqual(before, self.backend.calls)
+        finally:
+            with self.registry.transaction() as connection:
+                connection.execute("UPDATE instances SET writers=0 WHERE id='persistent-01'")
+
+    def test_expiry_during_grant_never_creates_h(self):
+        real = self.backend.runtime_connect
+        def expired(request, enabled, **kwargs):
+            result = real(request, enabled, **kwargs)
+            if enabled:
+                self.now += 100
+            return result
+        with patch.object(self.backend, "runtime_connect", side_effect=expired):
+            result = self.invoke("writer-open", self.payload)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+        self.assertEqual([], self.children)
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+        self.assertEqual(1, self.backend.calls.count("grant"))
+
+    def test_expiry_before_grant_does_not_open_connect(self):
+        control = self.registry.writer.postgresql
+        catalog = self.pg._catalog
+        def expired(*args, **kwargs):
+            result = catalog(*args, **kwargs)
+            with self.registry.transaction(read_only=True) as connection:
+                held = connection.execute("SELECT 1 FROM reservations WHERE operation=?",
+                                          (control.key(self.payload["sessionId"]),)).fetchone()
+            if held:
+                self.now += 100
+            return result
+        with patch.object(self.pg, "_catalog", side_effect=expired):
+            result = self.invoke("writer-open", self.payload)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+        self.assertNotIn("grant", self.backend.calls)
+        self.assertEqual([], self.children)
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_expiry_at_open_reply_is_not_published(self):
+        real = self.registry.writer.postgresql._child
+        def child(meta, deadline, **kwargs):
+            value = real(meta, deadline, **kwargs)
+            exchange = value.exchange
+            def expired(command, deadline):
+                result = exchange(command, deadline)
+                self.now += 100
+                return result
+            value.exchange = expired
+            return value
+        with patch.object(self.registry.writer.postgresql, "_child", side_effect=child):
+            result = self.invoke("writer-open", self.payload)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+        self.assertTrue(self.children[0].closed)
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_expiry_at_native_create_boundary_never_creates_process(self):
+        control = self.registry.writer.postgresql
+        save = control._save
+        settings = self.pg.settings
+        for boundary in ("before-check", "during-check"):
+            with self.subTest(boundary=boundary):
+                self.cleanup_writer()
+                self.now = 100
+                self.payload["sessionId"] = str(uuid.uuid4())
+                def expired_save(meta):
+                    save(meta)
+                    if boundary == "before-check" and meta.get("spawnPending"):
+                        self.now += 100
+                def expired_settings(*args):
+                    value = settings(*args)
+                    if boundary == "during-check":
+                        with self.registry.transaction(read_only=True) as connection:
+                            row = connection.execute("SELECT response FROM runtime_operations WHERE id=?",
+                                                     (control.key(self.payload["sessionId"]),)).fetchone()
+                        if row and json.loads(row[0]).get("spawnPending"):
+                            self.now += 100
+                    return value
+                with patch.object(control, "_save", side_effect=expired_save), \
+                        patch.object(self.pg, "settings", side_effect=expired_settings):
+                    result = self.invoke("writer-open", self.payload)
+                self.assertFalse(result["ok"], result)
+                self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+                child = self.children[-1]
+                self.assertFalse(child.lookup)
+                self.assertEqual([], child.sent)
+                self.assertTrue(child.closed)
+                with self.registry.transaction(read_only=True) as connection:
+                    meta = control._get(connection, self.payload["sessionId"])
+                self.assertIsNone(meta["creation"])
+                self.assertFalse(self.backend.connected)
+                self.assertEqual(0, self.row()["writers"])
+
+    def test_expiry_during_lookup_grant_never_creates_lookup(self):
+        self.open()
+        operation, req = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        self.assertTrue(self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=operation))["ok"])
+        real = self.backend.runtime_connect
+        def expired(request, enabled, **kwargs):
+            result = real(request, enabled, **kwargs)
+            if enabled:
+                self.now += 100
+            return result
+        lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
+        with patch.object(self.backend, "runtime_connect", side_effect=expired):
+            result = self.invoke("writer-io", dict(self.binding, request=lookup))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+        self.assertEqual(1, len(self.children))
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_accepted_edit_can_drain_after_expiry(self):
+        self.open()
+        operation, req = self.host_request()
+        exchange = self.children[0].exchange
+        def expired(command, deadline):
+            result = exchange(command, deadline)
+            self.now += 100
+            return result
+        with patch.object(self.children[0], "exchange", side_effect=expired):
+            result = self.invoke("writer-io", dict(self.binding, request=req), operation)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        self.assertFalse(self.backend.connected)
+
+    def test_expiry_before_lookup_send_does_not_forward_original(self):
+        self.open()
+        operation, req = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        self.assertTrue(self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=operation))["ok"])
+        control = self.registry.writer.postgresql
+        create = control._child
+        def expired(*args, **kwargs):
+            child = create(*args, **kwargs)
+            self.now += 100
+            return child
+        lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
+        with patch.object(control, "_child", side_effect=expired):
+            result = self.invoke("writer-io", dict(self.binding, request=lookup))
+        self.assertFalse(result["ok"], result)
+        self.assertEqual("LEASE_EXPIRED", result["error"]["code"])
+        self.assertTrue(self.children[-1].lookup)
+        self.assertFalse(hasattr(self.children[-1], "lookup_request"))
+        self.assertTrue(self.children[-1].closed)
         self.assertFalse(self.backend.connected)
         self.assertEqual(0, self.row()["writers"])
 
@@ -157,9 +404,9 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         with self.registry.transaction(read_only=True) as connection:
             original = control._get(connection, self.payload["sessionId"])["writerProcess"]
         operation, req = self.host_request()
-        self.fail = "reply"
+        self.failure = "reply"
         self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
-        self.fail = None
+        self.failure = None
         other, new_req = self.host_request()
         self.assertEqual("WRITER_PENDING", self.invoke("writer-io", dict(self.binding, request=new_req), other)["error"]["code"])
         lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
@@ -179,7 +426,7 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         for failure in ("open", "start"):
             with self.subTest(failure=failure):
                 self.payload["sessionId"] = str(uuid.uuid4())
-                self.fail = failure
+                self.failure = failure
                 response = self.invoke("writer-open", self.payload)
                 self.assertFalse(response["ok"])
                 self.assertFalse(self.backend.connected)
@@ -323,7 +570,7 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertNotIn("shop_data", {e["name"] for e in result["result"]["entries"]})
         operation, req = self.host_request()
-        self.fail = "reply"
+        self.failure = "reply"
         self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
         result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="")))
         self.assertFalse(result["ok"])
@@ -534,11 +781,11 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.assertTrue(send("open", opening)["ok"])
         self.assertFalse(send("monitor-open", dict(intervalTicks=20))["ok"])
         operation, req = self.host_request()
-        self.fail = "reply"
+        self.failure = "reply"
         lost = broker.execute(dict(version=1, command="io", operationId=operation, payload=dict(request=req)))
         self.assertFalse(lost["ok"])
         self.assertEqual("UNKNOWN", broker.state)
-        self.fail = None
+        self.failure = None
         count = len(calls)
         other, new_req = self.host_request()
         self.assertFalse(send("io", dict(request=new_req))["ok"])

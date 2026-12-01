@@ -1,9 +1,12 @@
 """実native Job/groupとpipeで、Host frame/lookup EOF・終端drainを検証する。"""
 
 import os
+from contextlib import nullcontext
 from pathlib import Path
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 from unittest.mock import patch
@@ -13,6 +16,41 @@ from .postgresql_writer_process import PostgresWriterProcess
 
 
 class ProcessTests(unittest.TestCase):
+    def test_binding_guard_crossing_deadline_does_not_create_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            if os.name == "nt":
+                from .postgresql_native import NATIVE
+            else:
+                from .postgresql_darwin import NATIVE
+            native = root / "runtime" / NATIVE
+            native.parent.mkdir(parents=True)
+            native.touch()
+            pg = SimpleNamespace(backend=SimpleNamespace(settings_root=root / "settings"),
+                                 registry=SimpleNamespace(root=root), game=dict(passfile=root / "game.pass"))
+            settings = dict(binding=dict(worldRoot=str(root / "world")), shop=dict(root=str(root / "shop")))
+            child = PostgresWriterProcess(pg, root, settings, str(uuid.uuid4()), created=None)
+            now, created = [10], []
+            def create(*args, before_create, **kwargs):
+                before_create()
+                created.append(True)
+            def verify():
+                now[0] = 21
+            try:
+                with patch("dev_server.postgresql_writer_process.storage.write"), \
+                        patch("dev_server.postgresql_writer_process.storage.mkdir"), \
+                        patch("dev_server.postgresql_writer_process.private_file", return_value=nullcontext()), \
+                        patch("dev_server.postgresql_writer_process.credentials", return_value=nullcontext()), \
+                        patch("dev_server.postgresql_writer_process.writer_command", return_value=[sys.executable, "-c", "pass"]), \
+                        patch.object(child.process, "start", side_effect=create), \
+                        patch("dev_server.postgresql_writer_process.time.monotonic", side_effect=lambda: now[0]):
+                    with self.assertRaises(TimeoutError):
+                        child.start(20, before_create=verify)
+                self.assertEqual([], created)
+                self.assertIsNone(child.process.pid)
+            finally:
+                child.finish(time.monotonic() + 10)
+
     def child(self, source):
         child = PostgresWriterProcess(None, None, None, str(uuid.uuid4()), created=None)
         child.child_input, child.output = os.pipe()

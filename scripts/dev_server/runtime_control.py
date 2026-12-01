@@ -89,12 +89,12 @@ class RuntimeControl:
         self._lock_deadline = threading.local()
 
     def configure_postgresql(self, instance, backend, game_profile, *, capacity_approval, prepare_timeout_seconds):
-        """Pの独立設定を登録する。管理要求からbackend/profileを受け取らない。"""
+        """Pの独立設定をメモリへ登録する。未完了Hの回収はsingleton起動後に行う。"""
         from .postgresql_runtime import PostgresqlRuntime
         identifier(instance, "instanceId")
         with self.registry.transaction(read_only=True) as connection:
             row = self.registry._instance(connection, instance)
-            recovery = row["state"] == "RECOVERY_REQUIRED" and connection.execute(
+            recovery = row["state"] in {"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"} and connection.execute(
                 "SELECT 1 FROM runtime_operations WHERE instance=? AND command='offline-h-session' AND status!='COMPLETED'",
                 (instance,)).fetchone() is not None
             require(recovery or row["state"] in {"FREE", "READY", "LEASED_STOPPED"} and not row["pending"]
@@ -103,8 +103,6 @@ class RuntimeControl:
                 "PROFILE_REQUIRED", "PG設定を稼働中又は重複登録できません")
         self.postgresql[instance] = PostgresqlRuntime(self.registry, backend, game_profile, capacity_approval=capacity_approval,
                                                      prepare_timeout_seconds=prepare_timeout_seconds)
-        if recovery:
-            self.registry.writer.postgresql.recover(instance)
 
     def _offline_open(self, token, *, operation_id, revision, ready, deadline):
         """P内部専用。停止証拠と同instance予約へ束縛してCを一度だけ生成する。"""

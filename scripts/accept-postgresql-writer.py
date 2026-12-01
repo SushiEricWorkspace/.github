@@ -18,7 +18,8 @@ import uuid
 from dev_server.build_inputs import canonical, digest
 from dev_server.local_ipc import request as ipc_request
 from dev_server.postgresql_backend import child_environment
-from dev_server.registry import RegistryError
+from dev_server.postgresql_writer_process import PostgresWriterProcess
+from dev_server.registry import Registry, RegistryError
 from dev_server.supervisor import new_request, supervise
 from dev_server import runtime_process, storage
 
@@ -144,6 +145,57 @@ def run(args):
         assert record["creation"] and record["gateState"] == "CLOSED"
         finish_normal(outside.pop())
 
+        # 実GRANT中の失効ではHを生成せず、同じ元予約でREVOKEする。
+        binding, payload = opening()
+        connect_sql = backend.runtime_connect
+        clock = registry.clock
+        def expire_grant(request, enabled, **kwargs):
+            result = connect_sql(request, enabled, **kwargs)
+            if enabled:
+                with registry.transaction(read_only=True) as connection:
+                    expires = registry._instance(connection, token["instanceId"])["expires"]
+                registry.clock = lambda: expires + 1
+            return result
+        try:
+            with patch.object(backend, "runtime_connect", side_effect=expire_grant), \
+                    patch.object(control, "_child", wraps=control._child) as spawn:
+                expired = invoke("writer-open", payload)
+            assert not expired["ok"] and expired["error"]["code"] == "LEASE_EXPIRED", expired
+            spawn.assert_not_called()
+            assert sql("SELECT NOT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
+            with registry.transaction(read_only=True) as connection:
+                assert registry._instance(connection, token["instanceId"])["writers"] == 0
+                record = control._get(connection, binding["sessionId"])
+            assert record["failure"] == "LEASE_EXPIRED" and record["creation"] is None and record["gateState"] == "CLOSED"
+        finally:
+            registry.clock = clock
+
+        # 生成直前の照合中に期限を跨いでも、native本人を作らない。
+        binding, payload = opening()
+        start = PostgresWriterProcess.start
+        created_pids = []
+        def delayed_start(self, deadline, *, lookup=False, before_create=None):
+            clocks = []
+            def verify():
+                before_create()
+                clock = patch("dev_server.postgresql_writer_process.time.monotonic", return_value=deadline + 1)
+                clock.start()
+                clocks.append(clock)
+            try:
+                return start(self, deadline, lookup=lookup, before_create=verify)
+            finally:
+                for clock in reversed(clocks):
+                    clock.stop()
+                created_pids.append(self.process.pid)
+                assert len(clocks) == 1
+        with patch.object(PostgresWriterProcess, "start", delayed_start):
+            late = invoke("writer-open", payload)
+        assert not late["ok"] and late["error"]["code"] == "UNKNOWN", late
+        assert created_pids == [None], created_pids
+        assert sql("SELECT NOT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
+        with registry.transaction(read_only=True) as connection:
+            assert registry._instance(connection, token["instanceId"])["writers"] == 0
+
         binding, payload = opening()
         opened = invoke("writer-open", payload)
         assert opened["ok"], opened
@@ -250,8 +302,60 @@ def run(args):
         assert closed["ok"], closed
         assert sql("SELECT NOT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
         finish_normal(outside.pop())
+
+        # P監督の中断とHのEOF終端を分け、未回収行を新Registryの標準起動で回収する。
+        binding, payload = opening()
+        assert invoke("writer-open", payload)["ok"]
+        abandoned = control.processes[binding["sessionId"]]
+        class Interrupted(Exception):
+            pass
+        with patch.object(control, "refresh", side_effect=Interrupted("fixture P interruption")):
+            server.join(timeout=10)
+            assert not server.is_alive(), "旧P監督が終了していません"
+        state["server"] = None
+        abandoned.finish(time.monotonic() + 60)
+        del control.processes[binding["sessionId"]]
+        assert isinstance(errors.get(timeout=2), Interrupted)
+        assert errors.empty()
+        with registry.transaction(read_only=True) as connection:
+            abandoned_row = dict(registry._instance(connection, token["instanceId"]))
+            original_record = control._get(connection, binding["sessionId"])
+        assert abandoned_row["state"] == "READY" and abandoned_row["writers"] == 1
+        assert original_record["gateState"] == "OPEN" and not original_record["writerProcess"]["closed"]
+        assert sql("SELECT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
+        fresh = Registry(registry.root)
+        fresh.runtime.configure_postgresql(token["instanceId"], backend, pg.game,
+            capacity_approval=pg.capacity_approval, prepare_timeout_seconds=600)
+        assert sql("SELECT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
+        registry = fresh
+        state["registry"] = registry
+        errors = Queue()
+        state["serverErrors"] = errors
+        server = threading.Thread(target=serve)
+        state["server"] = server
+        server.start()
+        ready_deadline = time.monotonic() + 10
+        while True:
+            if not errors.empty():
+                raise errors.get()
+            try:
+                ready = ipc_request(registry.root, new_request("status", dict(instanceId=token["instanceId"])), timeout=2)
+                assert ready["ok"], ready
+                break
+            except OSError:
+                assert time.monotonic() < ready_deadline, "再起動PのIPC受付期限"
+                time.sleep(0.1)
+        assert sql("SELECT NOT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
+        with registry.transaction(read_only=True) as connection:
+            recovered_row = dict(registry._instance(connection, token["instanceId"]))
+            recovered = registry.writer.postgresql._get(connection, binding["sessionId"])
+        assert recovered_row["state"] == "RECOVERY_REQUIRED" and recovered_row["writers"] == 0
+        assert recovered["gateState"] == "CLOSED" and recovered["writerProcess"]["closed"]
+        assert recovered["writerProcess"]["creation"] == original_record["writerProcess"]["creation"]
         results["writerSession"] = dict(singleH=True, repeatedSave=True, readOnlyLookup=True,
             beforeReadyRejectedAndClosed=True, whileHeldGameRejected=True, afterUnlockGameAccepted=True,
+            grantExpiryRejectedAndClosed=True, freshRegistryBootRecoveredBeforeAccept=True,
+            expiredCreationGuardDidNotSpawn=True,
             competitionEntry="PostgresWriterHost.beginGame（Minecraft server本体の起動は対象外）")
         print("単一H連続保存・正式lookup・通常ゲームadmission競合3境界・実CONNECT閉門: 成功", flush=True)
 

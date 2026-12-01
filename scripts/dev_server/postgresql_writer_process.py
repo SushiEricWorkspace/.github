@@ -33,7 +33,7 @@ class PostgresWriterProcess:
         self.closed = False
         self.cleanup_failed = False
 
-    def start(self, deadline, *, lookup=False):
+    def start(self, deadline, *, lookup=False, before_create=None):
         backend = self.pg.backend
         path = backend.settings_root / ("writer-" + self.session_id + ".json")
         require(not path.exists(), "EXISTING_DATA", "保持したH設定は再利用しません")
@@ -78,11 +78,18 @@ class PostgresWriterProcess:
             self.created(creation, self.identity)
 
         self._active(deadline)
+
+        def active():
+            self._active(deadline)
+            if before_create is not None:
+                before_create()
+            self._active(deadline)
+
         with open(os.devnull, "wb") as log:
             self.process.start(arguments, bundle, log, self.session_id, created,
                                input_fd=self.child_input, output_fd=self.child_output,
                                environment=child_environment(Path(arguments[0]).parent),
-                               before_create=lambda: self._active(deadline))
+                               before_create=active)
         self.started = True
         self._close_fd("child_input")
         self._close_fd("child_output")

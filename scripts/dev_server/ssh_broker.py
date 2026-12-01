@@ -150,12 +150,12 @@ class Broker:
                          checked["state"] == "RUNNING" and checked["runId"] == payload["runId"] and checked["nonce"] == payload["nonce"]
                          and not any(item["status"] == "UNKNOWN" for item in checked["writerSessions"])),
                         "STALE_RUN", "貸出に固定した起動を確認できません")
-                self.binding = {key: value for key, value in payload.items() if key != "owner"}
+                opening = {key: value for key, value in payload.items() if key != "owner"}
+                self.binding = {key: value for key, value in opening.items()
+                                if not pg or key not in {"intent", "originalOperationId", "timeoutSeconds"}}
                 self.owner = payload["owner"]
-                result = self._result("writer-open", dict(self.binding, pid=self.identity["pid"],
+                result = self._result("writer-open", dict(opening, pid=self.identity["pid"],
                                       startMillis=self.identity["startMillis"], cwd=self.identity["cwd"]), operation)
-                if pg:
-                    self.binding = {key: value for key, value in self.binding.items() if key not in {"intent", "originalOperationId", "timeoutSeconds"}}
                 self.state = "OPEN"
             elif command == "io":
                 result = self._result("writer-io", dict(self.binding, **payload), operation)

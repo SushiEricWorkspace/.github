@@ -84,7 +84,7 @@ class PostgresqlWriterControl:
         return {key: meta[key] for key in ("writerMode", "storageContractVersion", "instanceId", "epoch",
                                           "generation", "artifactId", "sessionId", "binding", "access", "resourceState")}
 
-    def _pg(self, meta):
+    def _pg(self, meta, *, advancing=False):
         pg = self.registry.runtime.postgresql[meta["instanceId"]]
         with self.registry.transaction(read_only=True) as connection:
             row = dict(self.registry._instance(connection, meta["instanceId"]))
@@ -101,17 +101,24 @@ class PostgresqlWriterControl:
                 "STALE_WRITER", "Hの承認設定が変更されました")
         _, receipt = pg._allocation(settings["allocationOperationId"])
         require(receipt["database"] == meta["database"], "STALE_WRITER", "元DB実体が一致しません")
+        if advancing:
+            with self.registry.transaction(read_only=True) as connection:
+                self.registry._token(self.registry._instance(connection, meta["instanceId"]),
+                                     dict(leaseId=meta["leaseId"], epoch=meta["epoch"],
+                                          expectedGeneration=meta["generation"]))
         return pg, generation, settings, request
 
     def _connect(self, meta, enabled, deadline):
-        pg, _, _, request = self._pg(meta)
+        pg, _, _, request = self._pg(meta, advancing=enabled)
         if enabled:
             pg._catalog(request, dict(database=meta["database"]), deadline)
         meta["gateState"] = "OPENING" if enabled else "CLOSING"
         self._save(meta)
         try:
+            if enabled:
+                self._pg(meta, advancing=True)
             pg.backend.runtime_connect(request, enabled, expected_database=meta["database"], deadline=deadline)
-            self._pg(meta)
+            self._pg(meta, advancing=enabled)
         except BaseException:
             meta["gateState"] = "UNKNOWN"
             self._save(meta)
@@ -154,7 +161,7 @@ class PostgresqlWriterControl:
             connection.execute("UPDATE runtime_operations SET status='COMPLETED' WHERE id=?", (self.key(meta["sessionId"]),))
 
     def _child(self, meta, deadline, *, lookup=False):
-        pg, generation, settings, _ = self._pg(meta)
+        pg, generation, settings, _ = self._pg(meta, advancing=True)
         nonce = str(uuid.uuid4())
         meta["processNonce"] = nonce
         meta["creation"] = meta["identity"] = None
@@ -174,7 +181,7 @@ class PostgresqlWriterControl:
         self.processes[meta["sessionId"]] = child
         meta["spawnPending"] = True
         self._save(meta)
-        child.start(deadline, lookup=lookup)
+        child.start(deadline, lookup=lookup, before_create=lambda: self._pg(meta, advancing=True))
         return child
 
     def _operation(self, meta, operation, fingerprint, command, detail, *, connection=None):
@@ -260,6 +267,7 @@ class PostgresqlWriterControl:
         try:
             self._connect(meta, True, deadline)
             child = self._child(meta, deadline)
+            self._pg(meta, advancing=True)
             raw = child.exchange(dict(type="open", expectedRunSha256=meta["runSha256"], sessionUuid=meta["sessionId"]), deadline)
             response = decode(raw)
             meta["openResponseSha256"] = digest(raw)
@@ -267,10 +275,11 @@ class PostgresqlWriterControl:
             meta["openStatus"] = status if type(status) is str and status in {"OPENED", "REJECTED", "UNKNOWN"} else "INVALID_RESPONSE"
             self._save(meta)
             require(response.get("status") == "OPENED", "HOST_OPEN_REJECTED", "正式HのOpenを拒否されました")
-            self._pg(meta)
+            self._pg(meta, advancing=True)
             self._reply(meta, response, None, "OPENED")
             meta["resourceState"] = "OPEN"
             self._save(meta)
+            self._pg(meta, advancing=True)
             return self._complete(meta, operation, dict(context=self.context(meta), hostResponseJson=raw.decode(), hostResponseSha256=digest(raw)))
         except BaseException as error:
             meta["failure"] = getattr(error, "code", "UNKNOWN")
@@ -370,6 +379,7 @@ class PostgresqlWriterControl:
         meta["pending"] = operation
         self._save(meta)
         try:
+            self._pg(meta, advancing=True)
             raw = self.processes[meta["sessionId"]].exchange(dict(type=req["kind"], request=request), deadline)
             response = decode(raw)
             self._pg(meta)
@@ -436,6 +446,7 @@ class PostgresqlWriterControl:
             before = digest(regular_bytes(current))
             self._connect(meta, True, deadline)
             child = self._child(meta, deadline, lookup=True)
+            self._pg(meta, advancing=True)
             request = dict(request, deadlineEpochMillis=None)
             child.send(canonical(request), deadline, framed=False)
             child._close_fd("output")
