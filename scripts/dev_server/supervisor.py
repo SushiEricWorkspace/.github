@@ -62,9 +62,12 @@ def dispatch(registry: Registry, message: dict) -> dict:
         return {"ok": False, "operationId": operation_id, "error": {"code": "INVALID_STATE", "message": "入力・権限・実体の検証に失敗しました"}}
 
 
-def supervise(root: Path, *, approval_file=None, approval_sha256=None) -> None:
-    """singleton OS lockを全期間保持する。再起動で不明枠を再貸出ししない。"""
-    registry = Registry(root)
+def supervise(root: Path, *, approval_file=None, approval_sha256=None, registry=None) -> None:
+    """singleton OS lockを保持する。registryはP内部で独立PG設定を済ませた同じrootだけを渡す。"""
+    if registry is None:
+        registry = Registry(root)
+    elif registry.root != root:
+        raise RegistryError("TARGET_MISMATCH", "独立設定したRegistryのrootが一致しません")
     if approval_file is not None:
         from .mod_control_runtime import ManagedRuntime, approved_input
         raw, approvals = approved_input(approval_file, approval_sha256, root, registry.inventory)
@@ -73,6 +76,7 @@ def supervise(root: Path, *, approval_file=None, approval_sha256=None) -> None:
     with private_lock(root / "manager" / "locks" / "supervisor.lock"):
         with listener(root) as server:
             boot = registry.begin_supervision()
+            registry.writer.postgresql.recover()
             print(encode({"ok": True, "result": {"supervisor": "ready", "bootId": boot, "pid": os.getpid()}}).decode(), flush=True)
             stopping = threading.Event()
 
@@ -94,9 +98,11 @@ def supervise(root: Path, *, approval_file=None, approval_sha256=None) -> None:
                     connection.close()
             with ThreadPoolExecutor(max_workers=4, thread_name_prefix="dev-server") as workers:
                 while not stopping.is_set():
+                    registry.writer.postgresql.refresh()
                     connection = server.accept(timeout=0.25)
                     if connection is not None:
                         workers.submit(handle, connection)
+            registry.writer.postgresql.recover()
 
 
 def new_request(command: str, payload: dict, *, operation_id: str | None = None, dry_run: bool = False) -> dict:

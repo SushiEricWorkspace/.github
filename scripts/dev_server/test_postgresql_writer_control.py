@@ -1,0 +1,552 @@
+"""実RegistryからPを直接呼び、単一H・非再送・閉門と型付き境界を検証する。"""
+
+from copy import deepcopy
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+from .build_inputs import canonical, digest
+from .postgresql_writer_control import EDIT, PostgresqlWriterControl
+from .registry import RegistryError
+from .supervisor import dispatch, new_request
+from . import test_postgresql_runtime as runtime_fixture
+from .test_supervisor import RegistryFixture
+from . import runtime_process
+from .ssh_broker import Broker
+from .test_connection_profiles import example_profile
+
+
+class WriterTests(RegistryFixture, unittest.TestCase):
+    prepare = runtime_fixture.PostgresqlRuntimeTests.prepare
+    row = runtime_fixture.PostgresqlRuntimeTests.row
+
+    def setUp(self):
+        runtime_fixture.PostgresqlRuntimeTests.setUp(self)
+        self.prepare()
+        self.token["expectedGeneration"] = self.generation
+        self.backend.state.update(stateRevision=1, phase=dict(type="game_saved", database=dict(revision=1)))
+        self.current = self.destination / "world/sushieric/run-state-v2/current.json"
+        self.current.parent.mkdir(parents=True, exist_ok=True)
+        self.current.write_bytes(canonical(self.backend.state))
+        who = runtime_process.identity(os.getpid())
+        self.payload = dict(self.token, writerMode="offline-pg", storageContractVersion=2,
+                            sessionId=str(uuid.uuid4()), intent="edit", pid=who["pid"],
+                            startMillis=who["startMillis"], cwd=who["cwd"])
+        self.binding = {k: v for k, v in self.payload.items() if k not in {"intent", "pid", "startMillis", "cwd"}}
+        self.children = []
+        self.fail = None
+        fixture = self
+
+        class Child:
+            def __init__(self, pg, generation, settings, nonce, *, created):
+                self.created, self.code = created, None
+                self.lookup = False
+                self.closed = False
+                self.cleanup_failed = False
+                self.sent = []
+                self.process = SimpleNamespace(pid=12345, poll=lambda: self.code)
+                fixture.children.append(self)
+
+            def start(self, deadline, *, lookup=False):
+                self.lookup = lookup
+                self.created(dict(pid=12345, ownerGroup="fake"), dict(pid=12345))
+                fixture.assertTrue(fixture.backend.connected)
+                if fixture.fail == "start":
+                    self.code = 2
+                    raise OSError("fixture start failure")
+
+            def exchange(self, command, deadline):
+                self.sent.append(deepcopy(command))
+                if fixture.fail == "open" and command["type"] == "open":
+                    return canonical(dict(version=1, status="REJECTED"))
+                if fixture.fail == "reply" and command["type"] == "edit":
+                    raise EOFError("fixture lost reply")
+                request = command.get("request")
+                if command["type"] == "edit":
+                    fixture.backend.state["stateRevision"] += 2
+                    fixture.current.write_bytes(canonical(fixture.backend.state))
+                return canonical(dict(version=1, status={"open": "OPENED", "edit": "SAVED", "read": "READ"}[command["type"]],
+                    sessionUuid=fixture.payload["sessionId"], requestId=request["requestId"] if request else None,
+                    runSha256=digest(fixture.current.read_bytes()), stateRevision=fixture.backend.state["stateRevision"],
+                    result=dict(type="Products", products=[]) if command["type"] == "read" else None))
+
+            def send(self, body, deadline, *, framed):
+                self.lookup_request = json.loads(body)
+
+            def _close_fd(self, name):
+                pass
+
+            def receive(self, deadline, *, framed):
+                return canonical(dict(outcome="COMPLETE", requestId=self.lookup_request["requestId"],
+                                      requestSha256="d" * 64, journalSha256="e" * 64,
+                                      runSha256=digest(fixture.current.read_bytes()), database=dict(fenced=True), transactionIds=[]))
+
+            def finish(self, deadline):
+                self.code = 0
+                self.closed = True
+                return 0
+
+        mock = patch("dev_server.postgresql_writer_control.PostgresWriterProcess", Child)
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.addCleanup(self.cleanup_writer)
+
+    def cleanup_writer(self):
+        self.fail = None
+        control = self.registry.writer.postgresql
+        for session in list(control.processes):
+            with self.registry.transaction(read_only=True) as connection:
+                meta = control._get(connection, session)
+            try:
+                control._finish(meta, __import__("time").monotonic() + 5)
+            except (RegistryError, OSError, ValueError):
+                pass
+
+    def invoke(self, command, payload, operation=None, dry=False):
+        return dispatch(self.registry, new_request(command, payload, operation_id=operation or str(uuid.uuid4()), dry_run=dry))
+
+    def open(self):
+        response = self.invoke("writer-open", self.payload)
+        self.assertTrue(response["ok"], response)
+        return response["result"]
+
+    def host_request(self, kind="edit"):
+        operation = str(uuid.uuid4())
+        action = dict(type=EDIT, products=[], directories=[]) if kind == "edit" else dict(type=EDIT.rsplit(".", 1)[0] + ".Products", ids=[])
+        body = dict(version=1, requestId=operation, worldUuid=self.backend.binding["worldUuid"], action=action, deadlineEpochMillis=1)
+        with self.registry.transaction(read_only=True) as connection:
+            meta = self.registry.writer.postgresql._get(connection, self.payload["sessionId"])
+        req = dict(action="host", kind=kind, requestJson=canonical(body).decode(), expectedRunSha256=meta["runSha256"],
+                   expectedStateRevision=meta["stateRevision"])
+        return operation, req
+
+    def test_one_h_for_reads_and_multiple_saves_then_close(self):
+        self.open()
+        for kind in ("read", "edit", "read", "edit"):
+            operation, req = self.host_request(kind)
+            result = self.invoke("writer-io", dict(self.binding, request=req), operation)
+            self.assertTrue(result["ok"], result)
+        self.assertEqual(1, len(self.children))
+        self.assertEqual(5, len(self.children[0].sent))
+        close = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
+        self.assertTrue(close["result"]["closed"])
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_same_id_reads_retained_reply_without_resending(self):
+        self.open()
+        operation, req = self.host_request()
+        payload = dict(self.binding, request=req)
+        first = self.invoke("writer-io", payload, operation)
+        replay = self.invoke("writer-io", payload, operation)
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(replay["result"]["replayed"])
+        self.assertEqual(2, len(self.children[0].sent))
+        changed = deepcopy(payload)
+        changed["request"]["requestJson"] += " "
+        self.assertEqual("OPERATION_CONFLICT", self.invoke("writer-io", changed, operation)["error"]["code"])
+
+    def test_lost_save_reply_freezes_new_edit_and_lookup_is_readonly(self):
+        self.open()
+        control = self.registry.writer.postgresql
+        with self.registry.transaction(read_only=True) as connection:
+            original = control._get(connection, self.payload["sessionId"])["writerProcess"]
+        operation, req = self.host_request()
+        self.fail = "reply"
+        self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.fail = None
+        other, new_req = self.host_request()
+        self.assertEqual("WRITER_PENDING", self.invoke("writer-io", dict(self.binding, request=new_req), other)["error"]["code"])
+        lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
+        response = self.invoke("writer-io", dict(self.binding, request=lookup))
+        self.assertTrue(response["ok"], response)
+        self.assertTrue(self.children[-1].lookup)
+        self.assertIsNone(self.children[-1].lookup_request["deadlineEpochMillis"])
+        self.assertEqual(operation, self.children[-1].lookup_request["requestId"])
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+        with self.registry.transaction(read_only=True) as connection:
+            meta = control._get(connection, self.payload["sessionId"])
+        self.assertEqual(dict(original, closed=True), meta["writerProcess"])
+        self.assertNotEqual(original["processNonce"], meta["processNonce"])
+
+    def test_open_lock_rejection_and_spawn_failure_close_connect(self):
+        for failure in ("open", "start"):
+            with self.subTest(failure=failure):
+                self.payload["sessionId"] = str(uuid.uuid4())
+                self.fail = failure
+                response = self.invoke("writer-open", self.payload)
+                self.assertFalse(response["ok"])
+                self.assertFalse(self.backend.connected)
+                self.assertEqual(0, self.row()["writers"])
+
+    def test_direct_fs_and_management_bypass_rejected_before_effect(self):
+        self.open()
+        requests = [dict(action="write", path="shop_data/a.yml", text="changed"),
+                    dict(action="move", path="item_data/a.yml", destination="shop_data/a.yml"),
+                    dict(action="delete", path="shop_data/a.yml"), dict(action="mkdir", path="shop_data/a"),
+                    dict(action="delete-directory", path="shop_data"),
+                    dict(action="write", path="item_data/a.yml", text="changed"),
+                    dict(action="api", message=dict(type="command_execute", command="unsafe"), timeoutSeconds=30),
+                    dict(action="database", message=dict(type="database_context_request"), timeoutSeconds=30),
+                    dict(action="read", path="shop_data/a.yml"), dict(action="server-read", path="usercache.json")]
+        for req in requests:
+            with self.subTest(req=req):
+                result = self.invoke("writer-io", dict(self.binding, request=req))
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["error"].get("rejectedBeforeEffect"), result)
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_wrong_version_bool_uuid_and_stale_point_never_sent(self):
+        for value in (1, "2", True, 2.0):
+            result = self.invoke("writer-open", dict(self.payload, storageContractVersion=value))
+            self.assertFalse(result["ok"])
+        self.assertFalse(self.invoke("writer-open", dict(self.payload, sessionId="invalid"))["ok"])
+        self.assertEqual([], self.children)
+        self.open()
+        operation, req = self.host_request()
+        req["expectedStateRevision"] = True
+        self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_missing_common_fields_are_structured_rejections(self):
+        for name in self.payload:
+            payload = dict(self.payload)
+            del payload[name]
+            with self.subTest(field=name):
+                response = self.invoke("writer-open", payload)
+                self.assertFalse(response["ok"], response)
+        self.assertEqual([], self.children)
+        self.assertFalse(self.backend.connected)
+
+    def test_sql_result_unknown_keeps_reservation_and_does_not_regrant(self):
+        real = self.backend.runtime_connect
+        def lost(request, enabled, **kwargs):
+            value = real(request, enabled, **kwargs)
+            raise TimeoutError("fixture unknown SQL")
+        with patch.object(self.backend, "runtime_connect", side_effect=lost):
+            response = self.invoke("writer-open", self.payload)
+        self.assertFalse(response["ok"])
+        with self.registry.transaction(read_only=True) as c:
+            meta = self.registry.writer.postgresql._get(c, self.payload["sessionId"])
+        self.assertEqual("UNKNOWN", meta["gateState"])
+        self.assertEqual(1, self.row()["writers"])
+        self.assertEqual([], self.children)
+        close = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
+        self.assertTrue(close["ok"], close)
+        self.assertEqual(0, self.row()["writers"])
+        self.assertFalse(self.backend.connected)
+
+    def test_dead_h_refresh_and_restart_close_original_gate(self):
+        self.open()
+        self.children[0].code = 3
+        self.registry.writer.postgresql.refresh()
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+        self.payload["sessionId"] = str(uuid.uuid4())
+        self.open()
+        self.registry.writer.postgresql.processes.clear()
+        with patch("dev_server.runtime_process.recorded_members", return_value=[]):
+            PostgresqlWriterControl(self.registry.writer).recover()
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(0, self.row()["writers"])
+
+    def test_pg_running_rejects_both_shop_move_paths_and_selects_v2(self):
+        writer = self.registry.writer
+        for req in (dict(action="move", path="item_data/a.yml", destination="shop_data/a.yml"),
+                    dict(action="move", path="shop_data/a.yml", destination="item_data/a.yml", text="changed"),
+                    dict(action="read", path=None),
+                    dict(action="move", path="item_data/a.yml", destination=True),
+                    dict(action="read", path="shop_history/2026-12-01.yml"),
+                    dict(action="list", path="player_data"),
+                    dict(action="delete-directory", path="shop_data")):
+            with self.assertRaises(RegistryError):
+                writer._validate_request(req, pg=True)
+        message = dict(type="database_context_request", storageContractVersion=2)
+        writer._validate_database_message(message, 30, pg=True)
+        with self.assertRaises(RegistryError):
+            writer._validate_database_message(message, 30)
+        with self.assertRaises(RegistryError):
+            writer._validate_database_message(dict(message, storageContractVersion=True), 30, pg=True)
+
+    def test_second_h_dry_run_and_expired_close(self):
+        dry = self.invoke("writer-open", self.payload, dry=True)
+        self.assertTrue(dry["ok"], dry)
+        self.assertEqual([], self.children)
+        self.assertEqual(0, self.row()["writers"])
+        self.open()
+        second = self.invoke("writer-open", dict(self.payload, sessionId=str(uuid.uuid4())))
+        self.assertEqual("WRITER_PENDING", second["error"]["code"])
+        self.assertEqual(1, len(self.children))
+        self.now += 100
+        closed = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
+        self.assertTrue(closed["ok"], closed)
+        self.assertFalse(self.backend.connected)
+
+    def test_closed_lookup_requires_attach_and_never_restarts_writer(self):
+        self.open()
+        operation, req = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
+        self.assertEqual("WRITER_PENDING", self.invoke("writer-io", dict(self.binding, request=lookup))["error"]["code"])
+        attached = self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=operation))
+        self.assertTrue(attached["ok"], attached)
+        self.assertEqual(1, len(self.children))
+        other, new_req = self.host_request()
+        self.assertEqual("WRITER_PENDING", self.invoke("writer-io", dict(self.binding, request=new_req), other)["error"]["code"])
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=lookup))["ok"])
+        self.assertEqual(2, len(self.children))
+        self.assertTrue(self.children[-1].lookup)
+
+    def test_unknown_sql_is_reobserved_by_refresh_without_regrant(self):
+        real = self.backend.runtime_connect
+        def lost(request, enabled, **kwargs):
+            real(request, enabled, **kwargs)
+            raise TimeoutError("fixture SQL unknown")
+        with patch.object(self.backend, "runtime_connect", side_effect=lost):
+            self.assertFalse(self.invoke("writer-open", self.payload)["ok"])
+        self.assertEqual(1, self.row()["writers"])
+        self.registry.writer.postgresql.refresh()
+        self.assertEqual(0, self.row()["writers"])
+        self.assertFalse(self.backend.connected)
+        self.assertEqual(1, self.backend.calls.count("grant"))
+
+    def test_bootstrap_root_is_filtered_and_forbidden_after_unknown(self):
+        self.open()
+        result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="")))
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("shop_data", {e["name"] for e in result["result"]["entries"]})
+        operation, req = self.host_request()
+        self.fail = "reply"
+        self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="")))
+        self.assertFalse(result["ok"])
+
+    def test_old_cleanup_cannot_close_successor_m_gate(self):
+        self.open()
+        with self.registry.transaction() as connection:
+            connection.execute("UPDATE instances SET run_id='successor',state='RUNNING' WHERE id='persistent-01'")
+        try:
+            before = self.backend.calls.count("revoke")
+            response = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
+            self.assertFalse(response["ok"])
+            self.assertEqual(before, self.backend.calls.count("revoke"))
+        finally:
+            with self.registry.transaction() as connection:
+                connection.execute("UPDATE instances SET run_id=NULL,state='READY' WHERE id='persistent-01'")
+
+    def test_epoch_change_after_save_is_not_published_to_old_lease(self):
+        self.open()
+        operation, req = self.host_request()
+        exchange = self.children[0].exchange
+        def changed(command, deadline):
+            value = exchange(command, deadline)
+            with self.registry.transaction() as connection:
+                connection.execute("UPDATE instances SET epoch=epoch+1 WHERE id='persistent-01'")
+            return value
+        try:
+            with patch.object(self.children[0], "exchange", side_effect=changed):
+                response = self.invoke("writer-io", dict(self.binding, request=req), operation)
+            self.assertFalse(response["ok"])
+            self.assertEqual("STALE_WRITER", response["error"]["code"])
+            self.assertNotIn("rejectedBeforeEffect", response["error"])
+        finally:
+            with self.registry.transaction() as connection:
+                connection.execute("UPDATE instances SET epoch=epoch-1 WHERE id='persistent-01'")
+
+    def test_cleanup_warning_is_not_a_permanent_world_gate(self):
+        self.open()
+        self.children[0].cleanup_failed = True
+        result = self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))
+        self.assertTrue(result["ok"], result)
+        with self.registry.transaction(read_only=True) as connection:
+            meta = self.registry.writer.postgresql._get(connection, self.payload["sessionId"])
+        self.assertTrue(meta["cleanupFailed"])
+        self.assertEqual("CLOSED", meta["gateState"])
+        self.payload["sessionId"] = str(uuid.uuid4())
+        self.open()
+        self.assertEqual(2, len(self.children))
+
+    def test_restart_without_creation_identity_keeps_gate_evidence(self):
+        self.open()
+        control = self.registry.writer.postgresql
+        with self.registry.transaction(read_only=True) as connection:
+            meta = control._get(connection, self.payload["sessionId"])
+        meta["creation"] = meta["identity"] = None
+        meta["writerProcess"].update(creation=None, identity=None)
+        control._save(meta)
+        child = control.processes.pop(meta["sessionId"])
+        before = self.backend.calls.count("revoke")
+        try:
+            with self.assertRaises(RegistryError) as caught:
+                PostgresqlWriterControl(self.registry.writer).recover()
+            self.assertEqual("WRITER_PENDING", caught.exception.code)
+            self.assertEqual(before, self.backend.calls.count("revoke"))
+            self.assertEqual(1, self.row()["writers"])
+        finally:
+            control.processes[meta["sessionId"]] = child
+
+    def test_open_timeout_does_not_add_a_new_cleanup_deadline(self):
+        control = self.registry.writer.postgresql
+        clocks, deadlines = [], []
+        def expired(child, command, deadline):
+            deadlines.append(deadline)
+            clock = patch("dev_server.postgresql_writer_control.time.monotonic", return_value=deadline + 1)
+            clock.start()
+            clocks.append(clock)
+            raise TimeoutError("fixture Open deadline")
+        try:
+            with patch("dev_server.postgresql_writer_control.PostgresWriterProcess.exchange", expired), \
+                    patch.object(control, "_finish", side_effect=TimeoutError("pending")) as finish:
+                response = self.invoke("writer-open", self.payload)
+            self.assertFalse(response["ok"])
+            self.assertEqual(deadlines[0], finish.call_args.args[1])
+            self.assertEqual(1, self.row()["writers"])
+            self.assertEqual(0, self.backend.calls.count("revoke"))
+        finally:
+            for clock in clocks:
+                clock.stop()
+        control.refresh()
+        self.assertEqual(0, self.row()["writers"])
+        self.assertFalse(self.backend.connected)
+
+    def test_malformed_host_envelope_is_rejected_without_send(self):
+        self.open()
+        for request in ({}, {"action": "host"}, {"action": "host-lookup"}):
+            with self.subTest(request=request):
+                response = self.invoke("writer-io", dict(self.binding, request=request))
+                self.assertEqual("INVALID_INPUT", response["error"]["code"])
+                self.assertTrue(response["error"]["rejectedBeforeEffect"])
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_original_operation_id_type_is_rejected_before_database_lookup(self):
+        self.open()
+        operation, req = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        for value in (None, [], {}, True, 7):
+            lookup = dict(action="host-lookup", originalOperationId=value, requestJson=req["requestJson"])
+            requests = (("writer-open", dict(self.payload, intent="lookup", originalOperationId=value)),
+                        ("writer-check", dict(self.binding, originalOperationId=value)),
+                        ("writer-io", dict(self.binding, request=lookup)))
+            for command, payload in requests:
+                with self.subTest(command=command, original=value):
+                    response = self.invoke(command, payload)
+                    self.assertEqual("INVALID_INPUT", response["error"]["code"])
+                    self.assertTrue(response["error"]["rejectedBeforeEffect"])
+        self.assertEqual(1, len(self.children))
+        self.assertEqual(2, len(self.children[0].sent))
+
+    def test_limited_states_reject_new_actions_without_io(self):
+        self.open()
+        _, host = self.host_request()
+        control = self.registry.writer.postgresql
+        with self.registry.transaction(read_only=True) as connection:
+            meta = control._get(connection, self.payload["sessionId"])
+        requests = (dict(action="write", path="item_data/a.yml", text="changed"),
+                    dict(action="move", path="item_data/a.yml", destination="item_data/b.yml"),
+                    dict(action="delete", path="item_data/a.yml"), dict(action="mkdir", path="item_data/a"),
+                    dict(action="api", message={}, timeoutSeconds=30),
+                    dict(action="database", message={}, timeoutSeconds=30),
+                    dict(action="list", path=""), host)
+        try:
+            for state, access in (("OPEN", "lookup"), ("UNKNOWN", "edit"),
+                                  ("CLOSING", "edit"), ("CLOSED", "lookup")):
+                meta.update(resourceState=state, access=access)
+                control._save(meta)
+                for request in requests:
+                    with self.subTest(state=state, access=access, action=request["action"]):
+                        response = self.invoke("writer-io", dict(self.binding, request=request))
+                        self.assertFalse(response["ok"], response)
+                        self.assertTrue(response["error"]["rejectedBeforeEffect"], response)
+            self.assertEqual(1, len(self.children))
+            self.assertEqual(1, len(self.children[0].sent))
+        finally:
+            meta.update(resourceState="OPEN", access="edit")
+            control._save(meta)
+
+    def test_unrelated_host_reply_never_advances_session(self):
+        for field, value in (("version", 2), ("sessionUuid", str(uuid.uuid4())),
+                             ("requestId", str(uuid.uuid4())), ("runSha256", "f" * 64), ("stateRevision", 999)):
+            with self.subTest(field=field):
+                self.payload["sessionId"] = self.binding["sessionId"] = str(uuid.uuid4())
+                self.open()
+                operation, req = self.host_request("read")
+                child = self.children[-1]
+                exchange = child.exchange
+                def unrelated(command, deadline):
+                    response = json.loads(exchange(command, deadline))
+                    response[field] = value
+                    return canonical(response)
+                with patch.object(child, "exchange", side_effect=unrelated):
+                    result = self.invoke("writer-io", dict(self.binding, request=req), operation)
+                self.assertEqual("INVALID_RESPONSE", result["error"]["code"])
+                self.assertNotIn("rejectedBeforeEffect", result["error"])
+                other, edit = self.host_request()
+                self.assertFalse(self.invoke("writer-io", dict(self.binding, request=edit), other)["ok"])
+                self.assertEqual(2, len(child.sent))
+                self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+
+    def test_lookup_rechecks_reservation_and_global_session_limit(self):
+        self.open()
+        operation, req = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        self.assertTrue(self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=operation))["ok"])
+        lookup = dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])
+        for busy in ("reservation", "limit"):
+            with self.subTest(busy=busy):
+                try:
+                    with self.registry.transaction() as connection:
+                        if busy == "reservation":
+                            connection.execute("INSERT INTO reservations VALUES('maintenance','maintenance','persistent-01',?,?)",
+                                               (self.token["leaseId"], self.token["epoch"]))
+                        else:
+                            for i in range(4):
+                                connection.execute("INSERT INTO runtime_operations VALUES(?,?,'offline-h-session','persistent-01','PENDING','{}')",
+                                                   ("occupied-" + str(i), "fixture"))
+                    response = self.invoke("writer-io", dict(self.binding, request=lookup))
+                    self.assertEqual("WRITER_PENDING", response["error"]["code"])
+                    self.assertEqual(1, len(self.children))
+                    self.assertFalse(self.backend.connected)
+                finally:
+                    with self.registry.transaction() as connection:
+                        connection.execute("DELETE FROM reservations WHERE operation='maintenance'")
+                        connection.execute("DELETE FROM runtime_operations WHERE id LIKE 'occupied-%'")
+
+    def test_ssh_unknown_allows_only_original_lookup_and_no_monitor(self):
+        profile = example_profile("windows" if os.name == "nt" else "macos", "ssh")
+        profile.update(managementRoot=str(self.root), python=sys.executable,
+                       cli=str(Path(__file__).parents[1] / "dev-server.py"))
+        calls = []
+        def call(command, payload, operation):
+            calls.append(command)
+            return self.invoke(command, payload, operation)
+        broker = Broker(self.root, profile, "persistent-01", "pg-manager", call=call)
+        def send(command, payload):
+            return broker.execute(dict(version=1, command=command, operationId=str(uuid.uuid4()), payload=payload))
+        opening = dict(self.binding, intent="edit", owner=self.row()["owner"])
+        self.assertTrue(send("open", opening)["ok"])
+        self.assertFalse(send("monitor-open", dict(intervalTicks=20))["ok"])
+        operation, req = self.host_request()
+        self.fail = "reply"
+        lost = broker.execute(dict(version=1, command="io", operationId=operation, payload=dict(request=req)))
+        self.assertFalse(lost["ok"])
+        self.assertEqual("UNKNOWN", broker.state)
+        self.fail = None
+        count = len(calls)
+        other, new_req = self.host_request()
+        self.assertFalse(send("io", dict(request=new_req))["ok"])
+        self.assertEqual(count, len(calls))
+        checked = send("check", dict(originalOperationId=operation))
+        self.assertTrue(checked["ok"], checked)
+        self.assertEqual("PENDING", checked["result"]["operationStatus"])
+        result = send("io", dict(request=dict(action="host-lookup", originalOperationId=operation, requestJson=req["requestJson"])))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(2, len(self.children))
+        self.assertTrue(self.children[-1].lookup)

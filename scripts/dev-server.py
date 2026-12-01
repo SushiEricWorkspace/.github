@@ -86,6 +86,14 @@ def main() -> int:
             operation_id = message["operationId"]
             if args.timeout_seconds <= 0:
                 raise RegistryError("INVALID_INPUT", "IPC待機期限は正整数で指定してください")
+            if payload.get("writerMode") == "offline-pg" and args.command.startswith("writer-") and not any(
+                    value == "--timeout-seconds" or value.startswith("--timeout-seconds=") for value in sys.argv):
+                from dev_server.postgresql_writer import operation_timeout
+                maximum = operation_timeout(args.command, payload)
+                seconds = payload.get("timeoutSeconds", maximum)
+                if type(seconds) is not int or not 0 < seconds <= maximum:
+                    raise RegistryError("INVALID_INPUT", "H期限が範囲外です")
+                args.timeout_seconds = seconds + 5
             response = request(args.root, message, timeout=args.timeout_seconds)
     except (RegistryError, ContractError) as error:
         response = {"ok": False, "operationId": operation_id, "error": {"code": getattr(error, "code", "INVALID_INPUT"), "message": str(error)}}

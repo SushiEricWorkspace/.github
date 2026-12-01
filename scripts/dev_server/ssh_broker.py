@@ -33,7 +33,7 @@ class Broker:
         require(self.identity is not None, "PROCESS_UNVERIFIED", "仲介のnative識別が必要です")
         self.profile, self.root, self.client_id = profile, root, client_id
         self.instance = instance_id
-        self.call = call or (lambda command, payload, operation: request(root, new_request(command, payload, operation_id=operation), timeout=35))
+        self.call = call or self._call
         self.journal = ConnectionJournal(root / "manager/ssh-connections",
                                          {"profileHash": profile_hash(profile), "instanceId": instance_id,
                                           "clientId": client_id, "pid": self.identity["pid"],
@@ -42,6 +42,16 @@ class Broker:
         self.owner = None
         self.monitor = None
         self.state = "READY"
+
+    def _call(self, command, payload, operation):
+        timeout = 35
+        if payload.get("writerMode") == "offline-pg":
+            from .postgresql_writer import operation_timeout
+            maximum = operation_timeout(command, payload)
+            seconds = payload.get("timeoutSeconds", maximum)
+            require(type(seconds) is int and 0 < seconds <= maximum, "INVALID_INPUT", "H期限が範囲外です")
+            timeout = seconds + 5
+        return request(self.root, new_request(command, payload, operation_id=operation), timeout=timeout)
 
     def _result(self, command, payload, operation):
         response = self.call(command, payload, operation)
@@ -64,7 +74,12 @@ class Broker:
         return checked
 
     def _validate(self, command, payload):
-        require(self.state not in {"UNKNOWN", "CLOSED"}, "CONNECTION_PENDING", "結果不明・終了済みの接続は再利用できません")
+        offline = self.binding is not None and self.binding.get("writerMode") == "offline-pg"
+        limited = offline and (command in {"check", "close"} or command == "io" and
+                               type(payload) is dict and type(payload.get("request")) is dict and
+                               payload["request"].get("action") == "host-lookup")
+        require(self.state not in {"UNKNOWN", "CLOSED"} or self.state == "UNKNOWN" and limited,
+                "CONNECTION_PENDING", "結果不明・終了済みの接続は限定照合だけを許可します")
         require(type(command) is str and command in COMMANDS, "INVALID_INPUT", "SSH仲介の許可対象外です")
         require(type(payload) is dict, "INVALID_INPUT", "payload objectが必要です")
         if command == "human":
@@ -80,17 +95,31 @@ class Broker:
             require(command != "release" or self.binding is None, "WRITER_PENDING", "writer接続中は返却できません")
             return
         if command == "open":
-            fields(payload, TOKEN_FIELDS | {"owner", "sessionId", "runId", "nonce"})
+            pg = "writerMode" in payload
+            extra = {"writerMode", "storageContractVersion", "intent"} if pg else {"runId", "nonce"}
+            extra |= {k for k in ("originalOperationId", "timeoutSeconds") if pg and k in payload}
+            fields(payload, TOKEN_FIELDS | {"owner", "sessionId"} | extra)
             require(payload["instanceId"] == self.instance and self.binding is None, "TARGET_MISMATCH", "未接続の同じ枠だけを開けます")
-            for name in ("owner", "sessionId", "runId", "nonce"):
+            for name in (("owner", "sessionId") if pg else ("owner", "sessionId", "runId", "nonce")):
                 identifier(payload[name], name)
+            if pg:
+                require(payload["writerMode"] == "offline-pg" and type(payload["storageContractVersion"]) is int
+                        and payload["storageContractVersion"] == 2 and payload["intent"] in {"edit", "lookup"},
+                        "INVALID_INPUT", "停止中PG modeが不正です")
             return
         if command == "close" and self.binding is None:
             fields(payload, set())
             return
         require(self.binding is not None, "NOT_CONNECTED", "writer接続が必要です")
-        fields(payload, {"request"} if command == "io" else {"intervalTicks"} if command == "monitor-open"
-               else {"timeoutSeconds"} if command == "monitor-read" else set())
+        require(not offline or not command.startswith("monitor-"), "INVALID_INPUT", "停止中Hは監視socketを使いません")
+        require(command != "check" or offline, "INVALID_INPUT", "checkは停止中Hの限定操作です")
+        expected = ({"request"} if command == "io" else {"intervalTicks"} if command == "monitor-open"
+                    else {"timeoutSeconds"} if command == "monitor-read" else set())
+        if offline and "timeoutSeconds" in payload:
+            expected |= {"timeoutSeconds"}
+        if offline and command == "check" and "originalOperationId" in payload:
+            expected |= {"originalOperationId"}
+        fields(payload, expected)
         if command == "monitor-read":
             require(type(payload["timeoutSeconds"]) is int and 0 < payload["timeoutSeconds"] <= 30,
                     "INVALID_INPUT", "監視待機は1〜30秒にしてください")
@@ -116,16 +145,22 @@ class Broker:
             elif command == "open":
                 token = {key: payload[key] for key in TOKEN_FIELDS}
                 checked = self._result("lease-check", dict(token, owner=payload["owner"]), uuid.uuid4().hex)
-                require(checked["state"] == "RUNNING" and checked["runId"] == payload["runId"] and checked["nonce"] == payload["nonce"]
-                        and not any(item["status"] == "UNKNOWN" for item in checked["writerSessions"]),
+                pg = payload.get("writerMode") == "offline-pg"
+                require((checked["state"] in {"READY", "LEASED_STOPPED"} if pg else
+                         checked["state"] == "RUNNING" and checked["runId"] == payload["runId"] and checked["nonce"] == payload["nonce"]
+                         and not any(item["status"] == "UNKNOWN" for item in checked["writerSessions"])),
                         "STALE_RUN", "貸出に固定した起動を確認できません")
                 self.binding = {key: value for key, value in payload.items() if key != "owner"}
                 self.owner = payload["owner"]
                 result = self._result("writer-open", dict(self.binding, pid=self.identity["pid"],
                                       startMillis=self.identity["startMillis"], cwd=self.identity["cwd"]), operation)
+                if pg:
+                    self.binding = {key: value for key, value in self.binding.items() if key not in {"intent", "originalOperationId", "timeoutSeconds"}}
                 self.state = "OPEN"
             elif command == "io":
-                result = self._result("writer-io", dict(self.binding, request=payload["request"]), operation)
+                result = self._result("writer-io", dict(self.binding, **payload), operation)
+            elif command == "check":
+                result = self._result("writer-check", dict(self.binding, **payload), operation)
             elif command == "monitor-open":
                 checked = self._checked()
                 self.monitor = Monitor(checked["managementEndpoint"], verify=self._checked)
@@ -142,9 +177,9 @@ class Broker:
                 if self.monitor is not None:
                     self.monitor.close(operation)
                     self.monitor = None
-                result = (self._result("writer-close", dict(self.binding, drained=True, disconnected=True), operation)
+                result = (self._result("writer-close", dict(self.binding, drained=True, disconnected=True, **payload), operation)
                           if self.binding is not None else {"closed": True})
-                self.state = "CLOSED"
+                self.state = "CLOSED" if result.get("closed") else "UNKNOWN"
             response = {"ok": True, "operationId": operation, "result": result}
             encode(response)
         except RegistryError as error:

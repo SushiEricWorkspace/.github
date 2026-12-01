@@ -12,6 +12,18 @@ from .database_proxy_bundle import _classpath
 MAIN = "io.github.sushiericworkspace.sushiericdatamodel.database.host.PostgresWriterCli"
 
 
+def operation_timeout(command, payload):
+    """停止中HのP内最大秒数。transportはこの値へ外側待機だけを加える。"""
+    if command == "writer-open":
+        return 120 if payload.get("intent") == "edit" else 30
+    if command == "writer-check":
+        return 5
+    if command == "writer-close":
+        return 60
+    request = payload.get("request")
+    return 60 if type(request) is dict and request.get("action") == "host-lookup" else 30
+
+
 def writer_command(root: Path, settings: Path):
     """検証済みPG bundleのJDK/Hostと、Pが承認した設定fileだけを選ぶ。
 
