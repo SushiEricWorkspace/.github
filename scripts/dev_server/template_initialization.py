@@ -5,7 +5,7 @@ import platform
 import json
 
 from .build_inputs import canonical, digest, regular_bytes
-from .contracts import LAYOUT_ID
+from .contracts import LAYOUT_ID, POSTGRESQL_LAYOUT_ID
 from .import_data import IMPORTED_TEMPLATES
 from .registry import Registry, require
 from .runtime_bundle import verify_bundle
@@ -43,14 +43,21 @@ def template_source(registry, payload):
     return dict(manifest, templateHash=digest(canonical(template)), sourceRuntime=runtime)
 
 
-def check_runtime(manifest, runtime, bundle):
+def check_runtime(manifest, runtime, bundle, *, source_bundle=None):
     """同じMinecraft版・保存layoutだけを初期コピーする。Mod互換性の証明にはしない。"""
     descriptor = json.loads(regular_bytes(bundle / "launch/profiles.json"))
     require(descriptor["version"] == 1 and descriptor["platform"] == platform.system()
             and descriptor["machine"] == platform.machine(),
             "ARTIFACT_MISMATCH", "作成先artifactのOS・architectureが一致しません")
     source = manifest["sourceRuntime"]
+    if runtime["layoutId"] == POSTGRESQL_LAYOUT_ID:
+        require(source_bundle is not None, "ARTIFACT_MISMATCH", "PG初期コピーの固定元bundleが必要です")
+        source_descriptor = json.loads(regular_bytes(source_bundle / "launch/profiles.json"))
+        require(source_descriptor["version"] == 1 and source_descriptor["platform"] == descriptor["platform"]
+                and source_descriptor["machine"] == descriptor["machine"],
+                "ARTIFACT_MISMATCH", "PG templateのOS・architectureが一致しません")
     versions = lambda value: next(tool["version"] for tool in value["tools"] if tool["name"] == "minecraft")
-    require(source["layoutId"] == runtime["layoutId"] == manifest["layout"]["layoutId"] == LAYOUT_ID
+    require(source["layoutId"] == runtime["layoutId"] == manifest["layout"]["layoutId"]
+            and runtime["layoutId"] in {LAYOUT_ID, POSTGRESQL_LAYOUT_ID}
             and versions(source) == versions(runtime),
             "ARTIFACT_MISMATCH", "Minecraft版または保存layoutが異なる初期コピーは未対応です")

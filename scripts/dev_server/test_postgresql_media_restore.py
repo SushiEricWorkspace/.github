@@ -94,6 +94,77 @@ class MediaRestoreTests(unittest.TestCase):
                     list(c.execute("SELECT * FROM reservations WHERE operation=?", (self.operation,))),
                     dict(self.registry._instance(c, "persistent-01")))
 
+    def test_registered_runtime_profile_rejects_before_allocation_and_preserves_approval(self):
+        previous = object()
+        self.registry.runtime.postgresql["persistent-01"] = previous
+        with self.assertRaisesRegex(ContractError, "未登録のP承認scope"):
+            self.run_restore()
+        self.assertIs(previous, self.registry.runtime.postgresql["persistent-01"])
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.trace)
+        self.assertFalse(self.registry.generation._journal(self.operation).exists())
+        with self.registry.transaction(read_only=True) as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM runtime_operations WHERE id=?", (self.operation,)).fetchone())
+            self.assertFalse(c.execute("SELECT 1 FROM reservations WHERE operation=?", (self.operation,)).fetchone())
+
+    def test_relative_backup_media_rejects_before_allocation(self):
+        self.control.media_directory = Path("relative-backup")
+        with self.assertRaisesRegex(ContractError, "絶対path"):
+            self.run_restore()
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.trace)
+        self.assertFalse(self.registry.generation._journal(self.operation).exists())
+
+    def test_restore_from_approved_backup_binds_exact_copy_and_original_hash(self):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        copy = Path(temporary.name).resolve()
+        (copy / "postgresql").mkdir()
+        (copy / "postgresql/manifest.json").write_bytes((self.path / "postgresql/manifest.json").read_bytes())
+        (copy / "data").mkdir()
+        for item in self.files:
+            (copy / "data" / item["path"]).write_bytes((self.path / "data" / item["path"]).read_bytes())
+        self.control.media_directory = copy
+        self.backend.restore_settings["snapshotDirectory"] = str(copy / "postgresql")
+        self.assertTrue(self.run_restore()["restored"])
+        journal = self.registry.generation._journal(self.operation)
+        self.assertEqual(str(copy), json.loads((journal / "requested.json").read_bytes())["mediaDirectory"])
+        self.assertTrue(self.path.is_dir())
+
+    def test_reset_uses_registered_template_through_same_adopt_pipeline(self):
+        self.payload.pop("snapshotId")
+        self.payload["templateId"] = "smoke-v1"
+        template = dict(snapshotId="source", artifactId=self.request["artifactId"], manifestHash=self.source_hash)
+        with patch("dev_server.template_control.TemplateControl.registered", return_value=template), \
+                patch("dev_server.template_initialization.check_runtime"):
+            # source/target layoutを実runtimeへ照合する部分だけは専用fake。
+            with patch("dev_server.runtime_bundle.verify_bundle", return_value={"layoutId":"sushieric-generation-postgresql-v1"}):
+                result = self.registry.execute("reset", self.payload, operation_id=self.operation)
+        self.assertTrue(result["restored"])
+        self.assertEqual("reset", self.record()[0]["command"])
+        self.assertEqual(["restore", "contents", "permissions", "runtime", "prepare"], self.trace)
+
+    def test_template_init_keeps_explicit_approval_and_same_restore_pipeline(self):
+        self.payload.pop("snapshotId")
+        template = dict(snapshotId="source", artifactId=self.request["artifactId"], manifestHash=self.source_hash)
+        self.payload.update(templateId="smoke-v1", sourceRoot=str(self.root), templateHash=digest(canonical(template)),
+            approvedBy=self.registry.inventory["operator"], taskId="pg-s4", purpose="専用fake初期化")
+        with patch("dev_server.template_control.TemplateControl.registered", return_value=template), \
+                patch("dev_server.runtime_bundle.verify_bundle", return_value={"layoutId":"sushieric-generation-postgresql-v1"}), \
+                patch("dev_server.template_initialization.check_runtime"):
+            result = self.registry.execute("template-init", self.payload, operation_id=self.operation)
+        self.assertTrue(result["restored"])
+        self.assertEqual("template-init", self.record()[0]["command"])
+
+    def test_missing_template_prevents_allocation(self):
+        self.payload.pop("snapshotId")
+        self.payload["templateId"] = "missing-template"
+        with self.assertRaises(Exception):
+            self.registry.execute("reset", self.payload, operation_id=self.operation)
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.trace)
+
     def test_parent_completes_after_adopt_and_prepare_and_releases_only_own_refs(self):
         result = self.run_restore()
         self.assertTrue(result["restored"])

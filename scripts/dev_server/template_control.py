@@ -22,14 +22,33 @@ TABLES = ("operations", "runtime_operations", "writer_operations", "reference_op
 
 class TemplateControl:
     """snapshotとテンプレートを上書きしない。失敗時はjournal・予約・途中ファイルを保全する。"""
-    def __init__(self, registry):
+    def __init__(self, registry, *, postgresql_backend=None, deadline=None):
         self.registry = registry
+        self.postgresql_backend, self.deadline = postgresql_backend, deadline
 
     def _shared(self, snapshot_id):
-        manifest = self.registry.snapshot._registered(snapshot_id)
+        manifest = self.registry.snapshot._registered(snapshot_id,
+            postgresql_backend=self.postgresql_backend, deadline=self.deadline)
         root = self.registry.root / "snapshots" / snapshot_id / "data"
-        require_shared(manifest, lambda name: regular_bytes(root / name))
-        require_compatible(manifest, verify_bundle(self.registry.root / "artifacts" / manifest["artifactId"]))
+        if manifest["schemaVersion"] == 2:
+            with self.registry.transaction(read_only=True) as c:
+                source = c.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,)).fetchone()
+                operation = c.execute("SELECT * FROM snapshot_operations WHERE id=?", (source["operation"],)).fetchone()
+            proof = json.loads(operation["response"]) if operation is not None and operation["status"] == "COMPLETED" else {}
+            require(proof.get("candidate") is True and proof.get("manifestHash") == digest(canonical(manifest))
+                    and proof.get("snapshotId") == snapshot_id, "TEMPLATE_MISMATCH", "完成したPG共有候補の登録が必要です")
+            from .template_data import shared_data
+            for item in manifest["files"]:
+                raw = regular_bytes(root / item["path"])
+                require(raw == shared_data(item["path"], raw), "TEMPLATE_MISMATCH", "PG共有設定が正規化されていません")
+        else:
+            require_shared(manifest, lambda name: regular_bytes(root / name))
+        runtime = verify_bundle(self.registry.root / "artifacts" / manifest["artifactId"])
+        if manifest["schemaVersion"] == 2:
+            require(runtime["schemaVersion"] == 3 and runtime["artifactId"] == manifest["artifactId"]
+                    and runtime["layoutId"] == manifest["layout"]["layoutId"], "TEMPLATE_MISMATCH", "PG候補のruntime/layoutが一致しません")
+        else:
+            require_compatible(manifest, runtime)
         return manifest, root
 
     def _report(self, instance, run_id, fixture, action):
@@ -95,6 +114,9 @@ class TemplateControl:
         return run, reports, IMPORT_CHECKS
 
     def _validation(self, payload, row, manifest, root):
+        if manifest["schemaVersion"] == 2:
+            from .postgresql_template import validate_template
+            return validate_template(self, payload, row, manifest, root)
         fixture = payload["fixture"]
         require(fixture in TEMPLATE_IDS, "INVALID_INPUT", "固定fixture名を指定してください")
         clean = manifest["cleanStop"]

@@ -138,9 +138,6 @@ class GenerationControl:
             require(not row["run_id"], "STALE_OPERATION", "起動後に古い世代切替を再適用しません")
             self.registry.runtime._active_generation(row)
             return dict(json.loads(cached["response"]), replayed=True, dryRun=dry_run)
-        if command == "restore" and payload["instanceId"] in self.postgresql_restore:
-            identifier(payload["snapshotId"], "snapshotId")
-            return self.postgresql_restore[payload["instanceId"]].execute(payload, operation_id, fingerprint, dry_run=dry_run)
         if command == "import":
             source = Path(payload["sourceDirectory"]).resolve()
             require(not source.is_relative_to(self.registry.root.resolve())
@@ -152,6 +149,10 @@ class GenerationControl:
             return self._create(command, payload, operation_id=operation_id, dry_run=dry_run, fingerprint=fingerprint)
 
     def _create(self, command, payload, *, operation_id, dry_run, fingerprint):
+        if command in {"restore", "reset", "template-init"} and payload["instanceId"] in self.postgresql_restore:
+            if command == "restore":
+                identifier(payload["snapshotId"], "snapshotId")
+            return self.postgresql_restore[payload["instanceId"]].execute(payload, operation_id, fingerprint, dry_run=dry_run, command=command)
         if command == "prepare" and "allocationOperationId" in payload:
             pg = self.registry.runtime.postgresql.get(payload["instanceId"])
             require(pg is not None, "PROFILE_REQUIRED", "PG用途別割当の独立承認がありません")
@@ -607,6 +608,10 @@ class GenerationControl:
                 "PROOF_MISMATCH", "当該runの待受予約と記録が一致しません")
 
     def _snapshot_recovery(self, row, operation, action, *, dry_run):
+        with self.registry.transaction(read_only=True) as connection:
+            recorded = connection.execute("SELECT response FROM snapshot_operations WHERE id=?", (operation,)).fetchone()
+        require(not (recorded and json.loads(recorded["response"]).get("postgresqlMediaCopy")),
+                "RECOVERY_REQUIRED", "PG媒体コピーの途中物・予約は旧snapshot recoverで解除しません")
         if (self.registry.root / "manager/operations" / ("template-" + operation)).exists():
             from .template_control import TemplateControl
             return TemplateControl(self.registry).recover(row, operation, action, dry_run=dry_run)

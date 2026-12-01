@@ -1,4 +1,5 @@
 """既知のゲーム保存rootを通常コピーするための収集・可搬設定変換。"""
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,17 @@ DISABLED_PROPERTIES = {"enable-query", "enable-jmx-monitoring", "management-serv
 DATA_DIRECTORIES = {"player_data", "item_data", "ore_data", "shop_data", "recipe_data", "shop_history"}
 DATA_FILES = {"placed_ores.yml", "placed_special_blocks.yml", "manager-compat.json"}
 CONFIG_KEYS = {"mining.ore_revival_second", "money.history_save_interval_second"}
+# 固定DataModel 0.4.0 / ModのWeaponScoreConfigYamlCodecが生成する数値slot。
+WEAPON_TYPES = """SWORD SHORT_SWORD LONG_SWORD AXE PICKAXE BOW SHORT_BOW CROSSBOW
+OTHER_WEAPON POTION SHIELD HELMET CHESTPLATE LEGGINGS BOOTS""".split()
+WEAPON_STATS = """MAX_HEALTH HEALTH_REGEN MAX_STAMINA INTELLIGENCE MANA_REGEN
+ABILITY_DAMAGE ABILITY_CRIT_DAMAGE ABILITY_CRIT_CHANCE STRENGTH PHYSICS_DAMAGE
+PHYSICS_CRIT_DAMAGE PHYSICS_CRIT_CHANCE DEFENCE_PENETRATION AILMENT_DAMAGE
+AILMENT_RESISTANCE BREAK_EFFICIENCY COMBAT_XP_EFFICIENCY MINING_XP_EFFICIENCY
+DEFENCE MINING_SPEED MINING_FORTUNE SPEED""".split()
+WEIGHT_KEYS = {"weapon_score.rarity_weight", "weapon_score.upgrade_weight"} | {
+    f"weapon_score.stat_weights.{kind}.{stat}" for kind in WEAPON_TYPES for stat in WEAPON_STATS}
+CONFIG_KEYS |= WEIGHT_KEYS
 
 
 def properties(data: bytes) -> dict[str, str]:
@@ -64,39 +76,49 @@ def portable_properties(data: bytes) -> bytes:
 
 
 def numeric_yaml(data: bytes, allowed: set[str]) -> bytes:
-    """現行の数値設定だけを受理し、コメント・未知キー・YAML拡張を持ち込まない。"""
-    values, parent, indent, parents = {}, None, None, set()
+    """既知の数値slotだけを正規化する。未知キー・文字列・YAML拡張は受け付けない。"""
+    values, parents, stack, indents = {}, set(), [], {}
     for raw in data.decode("utf-8").splitlines():
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
-        match = re.fullmatch(r"( *)([a-z][a-z_]*):(?: *([0-9]+))?", line)
+        match = re.fullmatch(r"( *)([A-Za-z][A-Za-z_]*):(?: *(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?))?", line)
         require(match is not None, "SETTINGS_UNSUPPORTED", "設定YAMLの形式が未対応です")
         spaces, name, value = match.groups()
+        depth = len(spaces)
+        while stack and depth <= stack[-1][0]:
+            stack.pop()
+        require(bool(stack) == bool(depth), "SETTINGS_UNSUPPORTED", "設定階層が不正です")
+        parent = stack[-1][1] if stack else ""
+        if parent:
+            require(indents.setdefault(parent, depth) == depth, "SETTINGS_UNSUPPORTED", "設定階層が不正です")
+        key = parent + "." + name if parent else name
         if value is None:
-            require(not spaces and name not in parents and any(key.startswith(name + ".") for key in allowed),
+            require(key not in parents and any(slot.startswith(key + ".") for slot in allowed),
                     "SETTINGS_UNSUPPORTED", "設定階層が不正です")
-            parents.add(name)
-            parent, indent = name, None
+            parents.add(key)
+            stack.append((depth, key))
             continue
-        if spaces:
-            require(parent is not None and (indent is None or len(spaces) == indent),
-                    "SETTINGS_UNSUPPORTED", "設定階層が不正です")
-            indent = len(spaces)
-        key = parent + "." + name if spaces else name
         require(key in allowed and key not in values, "SETTINGS_UNSUPPORTED", "設定に未知・重複項目があります")
-        values[key] = int(value)
-    require(values, "SETTINGS_UNSUPPORTED", "必要な設定項目がありません")
-    lines, group = [], None
-    for key, value in sorted(values.items()):
-        if "." in key:
-            section, name = key.split(".")
-            if group != section:
-                lines.append(section + ":")
-                group = section
-            lines.append(f"  {name}: {value}")
+        if key in WEIGHT_KEYS:
+            number = float(value)
+            require(math.isfinite(number) and number >= 0, "SETTINGS_UNSUPPORTED", "設定の重みは有限の0以上が必要です")
+            values[key] = str(number)
         else:
-            lines.append(f"{key}: {value}")
+            require(value.isdecimal(), "SETTINGS_UNSUPPORTED", "設定には整数が必要です")
+            values[key] = str(int(value))
+    require(values, "SETTINGS_UNSUPPORTED", "必要な設定項目がありません")
+    lines, previous = [], []
+    for key, value in sorted(values.items()):
+        parts = key.split(".")
+        parents = parts[:-1]
+        common = 0
+        while common < min(len(previous), len(parents)) and previous[common] == parents[common]:
+            common += 1
+        for index in range(common, len(parents)):
+            lines.append("  " * index + parents[index] + ":")
+        lines.append("  " * len(parents) + parts[-1] + ": " + value)
+        previous = parents
     return ("\n".join(lines) + "\n").encode()
 
 

@@ -87,12 +87,13 @@ def verify_pg_snapshot(path, backend, *, expected_hash, deadline):
 class PostgresqlSnapshot:
     """独立承認されたbackend/容量だけを使用する。I/OはRegistry transaction外で実行する。"""
 
-    def __init__(self, control, backend, *, capacity_raw, capacity_sha256, capacity_approval, timeout_seconds):
+    def __init__(self, control, backend, *, capacity_raw, capacity_sha256, capacity_approval, timeout_seconds, backup_directory=None):
         self.control, self.registry, self.backend = control, control.registry, backend
         self.capacity_raw, self.capacity_sha256 = capacity_raw, capacity_sha256
         self.capacity_approval = deepcopy(capacity_approval)
         require(type(timeout_seconds) is int and 0 < timeout_seconds <= 2147483647, "採取期限の独立指定が必要です")
         self.timeout_seconds = timeout_seconds
+        self.backup_directory = Path(backup_directory) if backup_directory is not None else None
 
     def _capacity(self, operation, size):
         verify_snapshot_capacity(self.capacity_raw, self.capacity_sha256, operation=operation,

@@ -92,7 +92,7 @@ class SnapshotControl:
         saved = runtime._proof(run, generation, stopped=True)
         return run, saved
 
-    def _registered(self, snapshot_id):
+    def _registered(self, snapshot_id, *, postgresql_backend=None, deadline=None):
         with self.registry.transaction(read_only=True) as connection:
             row = connection.execute("SELECT * FROM snapshots WHERE id=?", (snapshot_id,)).fetchone()
             require(row is not None, "NOT_FOUND", "完成snapshotが登録されていません")
@@ -101,11 +101,14 @@ class SnapshotControl:
         if json.loads(raw).get("schemaVersion") == 2:
             from .postgresql_snapshot import verify_pg_snapshot
             instance = json.loads(raw)["cleanStop"]["instanceId"]
-            require(instance in self.postgresql, "PROOF_REQUIRED", "PG媒体の独立検証backendがありません")
-            control = self.postgresql[instance]
             import time
-            manifest = verify_pg_snapshot(path, control.backend, expected_hash=row["manifest_hash"],
-                deadline=time.monotonic() + control.timeout_seconds)
+            if postgresql_backend is None:
+                require(instance in self.postgresql, "PROOF_REQUIRED", "PG媒体の独立検証backendがありません")
+                control = self.postgresql[instance]
+                postgresql_backend = control.backend
+                deadline = time.monotonic() + control.timeout_seconds
+            require(deadline is not None, "PROOF_REQUIRED", "PG媒体照合の期限が必要です")
+            manifest = verify_pg_snapshot(path, postgresql_backend, expected_hash=row["manifest_hash"], deadline=deadline)
         else:
             manifest = verify_snapshot(path)
         require(manifest["snapshotId"] == snapshot_id and manifest["artifactId"] == row["artifact"]
@@ -118,8 +121,13 @@ class SnapshotControl:
         if type(payload) is dict and payload.get("action") in {"validate", "promote"}:
             from .template_control import TemplateControl
             return TemplateControl(self.registry).execute(payload, operation_id=operation_id, dry_run=dry_run)
+        if type(payload) is dict and payload.get("action") == "backup":
+            fields(payload, TOKEN | {"action", "snapshotId", "backupId"})
+            require(payload["instanceId"] in self.postgresql, "PROOF_REQUIRED", "PG媒体の独立承認が必要です")
+            from .postgresql_snapshot_copy import copy_snapshot
+            return copy_snapshot(self.postgresql[payload["instanceId"]], payload, operation_id, dry_run=dry_run)
         require(type(payload) is dict and payload.get("action") in {"create", "candidate", "verify"},
-                "INVALID_INPUT", "snapshotはcreate・candidate・verify・validate・promoteを指定してください")
+                "INVALID_INPUT", "snapshotはcreate・candidate・verify・validate・promote・backupを指定してください")
         candidate = payload["action"] == "candidate"
         create = payload["action"] != "verify"
         fields(payload, {"action", "snapshotId"} | (TOKEN if create else set()) | ({"sourceSnapshotId"} if candidate else set()))
@@ -130,7 +138,9 @@ class SnapshotControl:
         require(payload["instanceId"] not in self.registry.runtime.postgresql or payload["instanceId"] in self.postgresql,
                 "PROOF_REQUIRED", "PG採取の独立backend/容量承認が必要です")
         if payload["instanceId"] in self.postgresql:
-            require(not candidate, "UNSUPPORTED_SNAPSHOT", "PG candidateは後続スライスまで拒否します")
+            if candidate:
+                from .postgresql_snapshot_copy import copy_snapshot
+                return copy_snapshot(self.postgresql[payload["instanceId"]], payload, operation_id, dry_run=dry_run)
             return self.postgresql[payload["instanceId"]].capture(payload, operation_id, dry_run=dry_run)
         fingerprint = digest(canonical(payload))
         with self.registry.transaction(read_only=True) as connection:
