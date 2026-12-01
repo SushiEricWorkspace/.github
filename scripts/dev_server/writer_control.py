@@ -27,9 +27,15 @@ class WriterControl:
         self.process_adapter = process_adapter
         self.database_proxies = {}
         self.database_lock = threading.RLock()
+        from .postgresql_writer_control import PostgresqlWriterControl
+        self.postgresql = PostgresqlWriterControl(self)
 
     def summary(self, connection, row):
         sessions = connection.execute("SELECT status FROM writer_sessions WHERE instance=?", (row["id"],)).fetchall()
+        sessions = list(sessions)
+        for item in connection.execute("SELECT response FROM runtime_operations WHERE instance=? AND command='offline-h-session' AND status!='COMPLETED'", (row["id"],)):
+            meta = json.loads(item[0])
+            sessions.append({"status": "UNKNOWN" if meta["resourceState"] == "CLOSED" else meta["resourceState"]})
         held = sum(item["status"] != "CLOSED" for item in sessions)
         require(held == row["writers"], "RECOVERY_REQUIRED", "writer登録数と枠の記録が一致しません")
         run = connection.execute("SELECT record FROM runs WHERE id=?", (row["run_id"],)).fetchone()
@@ -86,6 +92,17 @@ class WriterControl:
 
     def execute(self, command, payload, *, operation_id, dry_run=False):
         identifier(operation_id, "operationId")
+        if "writerMode" in payload:
+            try:
+                return self.postgresql.execute(command, payload, operation_id, dry_run)
+            except (RegistryError, ValueError, TypeError) as error:
+                if not isinstance(error, RegistryError):
+                    error = RegistryError("INVALID_INPUT", "停止中H要求の形式が不正です")
+                with self.registry.transaction(read_only=True) as connection:
+                    accepted = connection.execute("SELECT 1 FROM writer_operations WHERE id=?", (operation_id,)).fetchone()
+                if accepted is None:
+                    error.rejected_before_effect = True
+                raise error
         fields(payload, SESSION | ({"pid", "startMillis", "cwd"} if command == "writer-open" else
                                   {"request"} if command == "writer-io" else set() if command == "writer-check" else {"drained", "disconnected"}))
         for name in ("instanceId", "sessionId", "runId", "nonce"):
@@ -101,7 +118,7 @@ class WriterControl:
             try:
                 if type(payload["request"]) is dict and payload["request"].get("action") == "database":
                     payload = deepcopy(payload)
-                self._validate_request(payload["request"])
+                self._validate_request(payload["request"], pg=payload["instanceId"] in self.registry.runtime.postgresql)
             except ContractError:
                 raise RegistryError("INVALID_INPUT", "操作対象のパス形式が不正です", rejected_before_effect=True) from None
             except RegistryError as error:
@@ -683,14 +700,17 @@ class WriterControl:
             raise RegistryError("PERMISSION_DENIED", "操作対象を検査できません", rejected_before_effect=True) from None
 
     @staticmethod
-    def _validate_database_message(message, timeout):
+    def _validate_database_message(message, timeout, *, pg=False):
         require(type(timeout) is int and 1 <= timeout <= 30, 'INVALID_INPUT', 'DB待機時間は1〜30秒です')
         shape = {'database_context_request': set(), 'database_history_start': {'binding', 'filter'},
                  'database_history_page': {'handle', 'offset', 'limit'}, 'database_history_end': {'handle'},
                  'database_product_request': {'binding', 'request'}, 'money_history_save': {'playerUuid'}}
         require(type(message) is dict and type(message.get('type')) is str and message['type'] in shape,
                 'INVALID_INPUT', 'DB専用の型付き要求だけを受け付けます')
-        require(set(message) <= {'type', 'nonce'} | shape[message['type']],
+        if pg:
+            require(type(message.get('storageContractVersion')) is int and message['storageContractVersion'] == 2,
+                    'INVALID_INPUT', 'PG Management契約2が必要です')
+        require(set(message) <= {'type', 'nonce'} | ({'storageContractVersion'} if pg else set()) | shape[message['type']],
                 'INVALID_INPUT', '未知のDB要求項目があります')
         require(message.get('nonce') is None or type(message['nonce']) is str,
                 'INVALID_INPUT', 'nonce形式が不正です')
@@ -700,7 +720,7 @@ class WriterControl:
             raise RegistryError('INVALID_INPUT', 'DB要求は有限値のUTF-8 JSONだけを使用します') from None
         require(size <= 60 * 1024, 'MESSAGE_TOO_LARGE', 'Management要求は60KiBまでです')
 
-    def _validate_request(self, request):
+    def _validate_request(self, request, *, pg=False):
         require(type(request) is dict and type(request.get("action")) is str, "INVALID_INPUT", "writer要求が不正です")
         action = request["action"]
         shape = {"read": {"path"}, "server-read": {"path"}, "list": {"path"}, "write": {"path", "text"},
@@ -709,13 +729,19 @@ class WriterControl:
         require(action in shape, "INVALID_INPUT", "未対応のwriter要求です")
         fields(request, {"action"} | shape[action] | ({"text"} if action == "move" and "text" in request else set()))
         if action == "database":
-            self._validate_database_message(request["message"], request["timeoutSeconds"])
+            self._validate_database_message(request["message"], request["timeoutSeconds"], pg=pg)
             return
         if action == "api":
             from .writer_api import validate_message
             validate_message(request["message"], request["timeoutSeconds"])
             return
-        require(type(request["path"]) is str, "INVALID_INPUT", "相対パスが必要です")
+        require(type(request["path"]) is str and (action != "move" or type(request["destination"]) is str),
+                "INVALID_INPUT", "相対パスが必要です")
+        if pg:
+            paths = [request.get("path", ""), request.get("destination", "")]
+            require(not any(path.split("/")[0] in {"shop_data", "shop_history", "player_data"} for path in paths)
+                    and not (action not in {"read", "list", "server-read"} and any(path in {"", "."} for path in paths[:1])),
+                    "PATH_DENIED", "PG shop/履歴は型付き経路だけを使用します")
         if not (action == "list" and request["path"] == ""):
             self._allowed_path(request["path"], server=action == "server-read", write=action not in {"read", "list", "server-read"})
         if action == "move":
@@ -723,6 +749,19 @@ class WriterControl:
         if action == "write" or (action == "move" and "text" in request):
             require(type(request["text"]) is str, "INVALID_INPUT", "UTF-8テキストが必要です")
             encode(request)
+
+    def _offline_read(self, request):
+        """停止中OPEN接続のbootstrap読取だけを許可する。"""
+        self._validate_request(request, pg=True)
+        action, path = request["action"], request["path"]
+        allowed = path in {"config.yml", "manager-compat.json"} if action == "read" else False
+        if action == "server-read":
+            allowed = path == "config/SushiEricServerMod/manager-compat.json"
+        elif action == "list":
+            allowed = path == "" or path.split("/")[0] in {"item_data", "ore_data", "recipe_data"}
+        elif action == "read":
+            allowed |= path.split("/")[0] in {"item_data", "ore_data", "recipe_data"} and path.endswith(".yml")
+        require(allowed, "PATH_DENIED", "停止中bootstrap読取の対象外です")
 
     def _allowed_path(self, name, *, server=False, write=False):
         validate_relative_path(name)
