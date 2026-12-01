@@ -118,7 +118,8 @@ class PostgresqlSnapshotBackend:
                 [path, point, directory, operation, request_hash], runtime),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=child_environment(self.backend.java.parent),
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                umask=0o077 if os.name != "nt" else -1)
             self.process, self.readers = process, []
             self.completed = False
             try:
