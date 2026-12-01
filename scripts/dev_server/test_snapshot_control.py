@@ -314,3 +314,32 @@ class SettingsTests(unittest.TestCase):
         for value in (b"secret: 1\n", b"mining:\n  ore_revival_second: 12\n  ore_revival_second: 13\n", b"mining: &alias\n", b"mining:\n  ore_revival_second: !!int 12\n"):
             with self.subTest(value=value), self.assertRaises(RegistryError):
                 transform("config/SushiEricServerMod/config.yml", value)
+
+
+class NumericConfigTests(unittest.TestCase):
+    def test_fixed_mod_generated_config_preserves_weights_and_is_idempotent(self):
+        raw = (Path(__file__).parent / "testdata/postgresql-mod-config.yml").read_bytes()
+        raw = raw.replace(b"rarity_weight: 0.1", b"rarity_weight: 2.75")
+        raw = raw.replace(b"upgrade_weight: 5.0", b"upgrade_weight: 1.0e-7")
+        result = transform("config/SushiEricServerMod/config.yml", raw)
+        self.assertIn(b"rarity_weight: 2.75", result)
+        self.assertIn(b"upgrade_weight: 1e-07", result)
+        self.assertIn(b"MAX_HEALTH: 0.2", result)
+        self.assertEqual(334, sum(bool(line.rsplit(b":", 1)[-1].strip()) for line in result.splitlines()))
+        self.assertEqual(result, transform("config/SushiEricServerMod/config.yml", result))
+        from .template_data import shared_data
+        self.assertEqual(result, shared_data("config/SushiEricServerMod/config.yml", result))
+        zero = b"weapon_score:\n  rarity_weight: -0.0\n"
+        self.assertIn(b"rarity_weight: -0.0", transform("config/SushiEricServerMod/config.yml", zero))
+
+    def test_unknown_key_scalar_and_yaml_features_are_rejected(self):
+        valid = b"weapon_score:\\n  stat_weights:\\n    SWORD:\\n      MAX_HEALTH: 0.2\\n"
+        for raw in (valid.replace(b"SWORD", b"UNKNOWN"), valid.replace(b"MAX_HEALTH", b"UNKNOWN"),
+                    valid.replace(b"0.2", b".inf"), valid.replace(b"0.2", b"1.0e+999"),
+                    valid.replace(b"0.2", b"012"), valid.replace(b"0.2", b"00.2"),
+                    valid.replace(b"0.2", b"-1"), valid.replace(b"0.2", b"'0.2'"),
+                    valid.replace(b"0.2", b"*alias"), valid.replace(b"0.2", b"!!float 0.2"),
+                    valid + b"      MAX_HEALTH: 0.3\\n",
+                    b"mining:\\n  ore_revival_second: 12.5\\n"):
+            with self.subTest(raw=raw), self.assertRaises(RegistryError):
+                transform("config/SushiEricServerMod/config.yml", raw)

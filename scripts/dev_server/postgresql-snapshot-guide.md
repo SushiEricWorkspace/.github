@@ -1,6 +1,6 @@
 # PostgreSQL媒体の採取と復元（#54 S2/S3）
 
-PG layout v2の正常停止点から、公開Snapshot APIのworld/shop/custom dumpと、管理側のportable追加fileを一組で保存します。復元は独立承認されたRESTORE_EMPTY専用入口を使います。reset・candidate/template公開は後続スライスまで拒否します。#64のH認証生成・監督・汎用sessionは実装しません。
+PG layout v2の正常停止点から、公開Snapshot APIのworld/shop/custom dumpと、管理側のportable追加fileを一組で保存します。復元は独立承認されたRESTORE_EMPTY専用入口を使います。PG候補化・templateの独立検証/昇格・reset/template-init・別保存先コピーも同じData媒体を使用します。#64のH認証生成・監督・汎用sessionは実装しません。
 
 ## 登録と入口
 
@@ -42,6 +42,7 @@ PG媒体はmanifest schemaVersion 2、root集合はdata/・postgresql/・evidenc
 
 - postgresql/: 公開Data媒体を変更せず収録。world/・shop_data/・database.dump・.snapshot-operation/plan.json・manifest.jsonです。Data manifestが正常停止点、DB identity/marker、schema/checksum、sequence、runtime/tool版、dump/file hashを結びます。DB全表の独自hashは作りません。
 - data/: rootのserver.propertiesとaccount file、既存分類済みconfigの追加fileです。world/shopやpostgresql.json、secret/passfileを混ぜません。既存のport/RCON秘密/管理設定の除去を再利用します。
+  固定Modの共通configはmining/moneyとweapon_scoreの既知数値slotを保存します。weapon_scoreのitem/stat名は固定DataModel 0.4.0の集合に限定し、有限の非負値だけを受理します。未知キー・文字列・YAML拡張は拒否し、設定値を既定値へ置換しません。
 - evidence/: source-point.json、completed-point.json、stop-proof.json、save-request.json、save-response.json。元停止proofと原文hashを不変に束縛します。
 - 外側manifest: 元operation/request・generation/artifact・layout・停止proof・Data manifest/plan・容量確認・tool閉包・実DB catalog・完了記録・追加file/evidence hashを束縛します。COMPLETEは外側manifestの元bytesのhashです。
 
@@ -65,7 +66,7 @@ helper/tool終了・応答喪失・期限/容量不足・差替え・copy/dump/�
 
 ## 登録媒体からの復元（S3）
 
-Pは公開RestoreHost用のtarget/failed lookup、公開observeFailureの結果、未使用DB/role、新generation、capacity approvalを独立に用意します。#148のRESTORE_EMPTY承認を再利用し、媒体CLIが接続先・秘密・DB名を自動生成しません。snapshot_backendは採取元の固定PostgresqlSnapshotBackendです。復元先の固定tool/runtimeも元媒体と同一である必要があります。
+Pは公開RestoreHost用のtarget/failed lookup、公開observeFailureの結果、未使用DB/role、新generation、capacity approvalを独立に用意します。 PG runtimeの独立承認を既に登録したP scopeでは別DB/世代へ上書きせず、全Mの正常停止・終了を確認した後、新しいRegistry/P承認scopeで次世代を準備します。復元入口でも重複を割当前に拒否します。元rootのlease/epoch・停止証拠・active・予約は新scopeでも再照合します。#148のRESTORE_EMPTY承認を再利用し、媒体CLIが接続先・秘密・DB名を自動生成しません。snapshot_backendは採取元の固定PostgresqlSnapshotBackendです。復元先の固定tool/runtimeも元媒体と同一である必要があります。
 
     registry.generation.configure_postgresql_restore(
         instance_id, restore_backend, game_profile,
@@ -96,3 +97,21 @@ allocation_request_rawはpurpose=RESTORE_EMPTY、snapshotSha256は内側Data man
 I/O中はRegistry transactionを保持しません。Dataが同一worldの所有lockを正規directory順で取得・保持し、同一sessionの終了・失効後は復元先を再利用しません。途中restore・ACL/adopt/正常記録/世代構築/応答喪失では原本と失敗target・journal・保持参照を残しRECOVERY_REQUIREDにします。旧recoverのresume/rollbackでPG媒体targetや予約を解除しません。
 
 Windows実PG受入ではCOMMITTED履歴・FK/trigger/Flyway・identity・sequenceを含む全体archiveを使います。元M認証とstart contextだけが限定fixtureであり、実Mod本人による採取/起動受入とは区別します。順序mutation・応答喪失・記録後失敗・容量不足は実Registry/専用fakeでも検証し、共有diskを枯渇させません。
+
+## PG共有候補・template・reset（S4）
+
+PGのcandidateは登録済み媒体から既存copy_verified_treeで一組をコピーします。Data内側のworld/shop/archive・保存証拠は変更せず、外側portable account一覧と設定だけを既存shared_dataで正規化し、新しいsnapshotId/hashへ登録します。schemaVersion=2の媒体形は維持し、候補の作成元・完成hashはsnapshot_operationsの不変要求/完成記録に結びます。私用PG媒体をそのまま共有templateとして受け付けません。
+
+snapshot validate/promoteは既存の独立instance・固定fixture・明示承認の入口を再利用します。PGではS3の公開adopt receipt、元媒体hash、実Mod fixtureのcreate/verify結果、正常停止証拠を照合します。採用されたという事実だけでtemplateへ昇格しません。旧SQLiteテンプレートの自動promoteやPG変換は行いません。
+
+resetのpayloadは通常の世代token・artifactId・generationId・acceptEula・templateIdです。template-initは従来のsourceRoot/templateHash/approvedBy/taskId/purposeも要求します。configure_postgresql_restoreの独立承認は新DB/新generationごとに用意し、既存の同一Restore session/adoptを使用します。source/targetのworld UUIDは固定Data APIの要件どおり同じworld来歴を保ち、DB UUIDとgenerationは新しくします。新world UUIDへ付け替えるAPIにはしません。
+
+template-initのコピー元排他は既存template_guardを使用し、対応OS/architecture・Minecraft版・PG layoutを照合します。lease/epoch/run/generation/request・元template/媒体hashと元activeを前後確認し、失敗世代・元媒体・元DBは削除しません。
+
+## 別保存先（S4）
+
+configure_postgresqlの独立承認へbackup_directoryを加えます。親directoryは運用者が承認した新規private保存先とし、管理rootから分離します。payloadは通常tokenとaction=backup、snapshotId、backupIdだけです。保存先の自由pathは要求から受け取りません。
+
+保存先に既存の同名directoryがあれば拒否し、既存copy_verified_treeで全file・hash・空directoryを耐久コピーします。媒体全体を公開Data verifierで再検証し、コピーのtreeHashと元/先manifest hashを操作記録へ束縛します。原本・途中物は自動削除しません。確定後の応答喪失は完成記録を格下げせず、同じoperationIdでの読戻しだけを許します。未完了コピーの再作用は拒否します。別物理ディスクであることの確認/承認は従来backup-guideの手順を守ります。同じdisk上のunit fixtureを別媒体実受入として報告しません。
+
+復元はconfigure_postgresql_restoreのmedia_directoryへ承認済み保存先の媒体directoryを指定します。元snapshotの登録hashと一致する一組だけを受理し、内側Data manifest/snapshot hash・固定tool/profile・新DB/世代・容量確認は従来どおり照合します。秘密やPG data directoryをそのままコピーする機構にはしません。

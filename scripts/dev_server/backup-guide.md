@@ -55,3 +55,9 @@ reportにはコピーのtreeHash、論理bytes、コピー・復元・起動時�
 同じrootでのハーネス再実行は既存データとして拒否されます。
 残る自身のJVM・supervisorは証跡とOS所有識別を照合し、[復旧手順](generation-guide.md)と運用者の指示に従います。
 保全rootは起動用ではありません。バックアップと保全物の削除は別の許可が必要です。
+
+## PostgreSQL媒体
+
+PG layoutは旧verify_templatesのrootコピー経路へ渡しません。[PG媒体ガイド](postgresql-snapshot-guide.md)のsnapshot backup入口を使い、登録済みのworld/shop/custom archive一組だけを既存耐久コピーで保存します。PG service/data directory・root外secretをバックアップへ混ぜません。
+
+別物理ディスク・保存先の明示承認は同じ要件です。復元先は新DB/新generationで、独立承認したRESTORE_EMPTY・同一sessionの公開adopt・正常記録/Registry/start gateを使用します。同じFS内のunitコピーや公開writerだけのfixtureを、別媒体・実Modの受入へ代用しません。
