@@ -10,7 +10,8 @@ import time
 import uuid
 
 from .build_inputs import canonical, digest, regular_bytes
-from .local_ipc import decode, encode
+from .contracts import ContractError
+from .local_ipc import decode, encode, plain_path
 from .registry import RegistryError, fields, identifier, require
 from .runtime_control import TOKEN
 from .postgresql_writer_process import PostgresWriterProcess
@@ -341,6 +342,34 @@ class PostgresqlWriterControl:
                 "OPERATION_CONFLICT", "同じsessionの元Editが必要です")
         return json.loads(item["response"])
 
+    def _list_shop(self, settings, path):
+        parts = path.split("/")[1:]
+        target = Path(settings["shop"]["root"]).joinpath(*parts)
+        try:
+            plain_path(target)
+        except OSError:
+            raise RegistryError("PATH_DENIED", "shop一覧のリンク経路は使用できません") from None
+        require(str(target.resolve()) == str(target), "PATH_DENIED", "shop一覧の別名経路は使用できません")
+        if not target.exists():
+            return dict(entries=[])
+        require(target.is_dir(), "PATH_DENIED", "shop一覧はdirectoryだけが対象です")
+        entries = []
+        for child in sorted(target.iterdir()):
+            try:
+                self.writer._allowed_path(path + "/" + child.name)
+                plain_path(child)
+            except (ContractError, OSError, RegistryError):
+                continue
+            directory = child.is_dir()
+            if not directory and not (parts and child.is_file() and child.suffix == ".yml" and child.stat().st_nlink == 1):
+                continue
+            name = child.name if directory else child.stem
+            if re.fullmatch(r"[a-z0-9_]+", name) and len(".".join([*parts, name])) <= 256:
+                entries.append(dict(name=child.name, isDirectory=directory))
+        response = dict(entries=entries)
+        encode(response)
+        return response
+
     def _io(self, payload, operation, fingerprint, deadline, dry):
         row, meta = self._session(payload)
         req = payload["request"]
@@ -349,13 +378,16 @@ class PostgresqlWriterControl:
             require(meta["access"] == "edit" and meta["resourceState"] == "OPEN" and not meta["pending"],
                     "WRITER_PENDING", "bootstrap読取はOPEN編集接続だけです")
             self.writer._offline_read(req)
-            self._pg(meta)
+            _, _, settings, _ = self._pg(meta)
             if dry:
                 return dict(dryRun=True, wouldExecute="writer-io")
+            if req["action"] == "list" and req["path"].split("/")[0] == "shop_data":
+                self.registry.runtime._active_generation(row)
+                return self._list_shop(settings, req["path"])
             response = self.writer._io(row, req, operation)
             if req["action"] == "list" and req["path"] == "":
                 response["entries"] = [e for e in response["entries"] if e["name"] in
-                    {"item_data", "ore_data", "recipe_data", "config.yml", "manager-compat.json"}]
+                    {"item_data", "ore_data", "recipe_data", "shop_data", "config.yml", "manager-compat.json"}]
             return response
         require(req["action"] in {"host", "host-lookup"}, "PATH_DENIED", "停止中は型付きHost要求だけです")
         fields(req, {"action", "originalOperationId", "requestJson"} if req["action"] == "host-lookup" else

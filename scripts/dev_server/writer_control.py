@@ -720,7 +720,7 @@ class WriterControl:
             raise RegistryError('INVALID_INPUT', 'DB要求は有限値のUTF-8 JSONだけを使用します') from None
         require(size <= 60 * 1024, 'MESSAGE_TOO_LARGE', 'Management要求は60KiBまでです')
 
-    def _validate_request(self, request, *, pg=False):
+    def _validate_request(self, request, *, pg=False, shop_list=False):
         require(type(request) is dict and type(request.get("action")) is str, "INVALID_INPUT", "writer要求が不正です")
         action = request["action"]
         shape = {"read": {"path"}, "server-read": {"path"}, "list": {"path"}, "write": {"path", "text"},
@@ -739,7 +739,8 @@ class WriterControl:
                 "INVALID_INPUT", "相対パスが必要です")
         if pg:
             paths = [request.get("path", ""), request.get("destination", "")]
-            require(not any(path.split("/")[0] in {"shop_data", "shop_history", "player_data"} for path in paths)
+            protected = {"shop_history", "player_data"} if shop_list and action == "list" else {"shop_data", "shop_history", "player_data"}
+            require(not any(path.split("/")[0] in protected for path in paths)
                     and not (action not in {"read", "list", "server-read"} and any(path in {"", "."} for path in paths[:1])),
                     "PATH_DENIED", "PG shop/履歴は型付き経路だけを使用します")
         if not (action == "list" and request["path"] == ""):
@@ -752,13 +753,16 @@ class WriterControl:
 
     def _offline_read(self, request):
         """停止中OPEN接続のbootstrap読取だけを許可する。"""
-        self._validate_request(request, pg=True)
+        self._validate_request(request, pg=True, shop_list=True)
         action, path = request["action"], request["path"]
         allowed = path in {"config.yml", "manager-compat.json"} if action == "read" else False
         if action == "server-read":
             allowed = path == "config/SushiEricServerMod/manager-compat.json"
         elif action == "list":
             allowed = path == "" or path.split("/")[0] in {"item_data", "ore_data", "recipe_data"}
+            if path.split("/")[0] == "shop_data":
+                parts = path.split("/")[1:]
+                allowed = all(re.fullmatch(r"[a-z0-9_]+", part) for part in parts) and len(".".join(parts)) <= 256
         elif action == "read":
             allowed |= path.split("/")[0] in {"item_data", "ore_data", "recipe_data"} and path.endswith(".yml")
         require(allowed, "PATH_DENIED", "停止中bootstrap読取の対象外です")
