@@ -18,7 +18,9 @@ Pはgenerationに固定された既存game設定・秘密slotを再利用する�
 
 timeoutSecondsはpayload直下の正整数。最大は編集open120秒、lookup attach30秒、Host操作30秒、lookup/close60秒、check5秒で、CLI/SSHは外側に5秒を加える。既存startの期限は変更しない。SQL結果不明は元予約・gate状態・要求hashを保持し、自動GRANTしない。再起動時は未閉門Hを先に再照合し、承認PG設定/元DB確認なしで新規受付を再開しない。
 
-PG shopの汎用write/move/delete/directory操作はRUNNINGでも拒否する。停止中は非shop更新・Management APIも禁止し、OPEN編集接続に限ってcompat/configとitem/ore/recipeの限定bootstrap読取を許可する。lookup専用・UNKNOWN・CLOSEDからは元要求の照合/状態確認/本人closeだけを許す。H資源・CONNECT gate・元Edit結果は独立して記録する。
+PG shopの汎用write/move/delete/directory操作はRUNNINGでも拒否する。停止中は非shop更新・Management APIも禁止し、OPEN編集接続に限ってcompat/configとitem/ore/recipeの限定bootstrap読取を許可する。shop_dataは名前のlistだけを追加で許可し、本文はHの型付きReadで取得する。lookup専用・UNKNOWN・CLOSING・CLOSEDからは元要求の照合/状態確認/本人closeだけを許す。H資源・CONNECT gate・元Edit結果は独立して記録する。
+
+停止中の商品ID一覧は`writer-io`の`request: {"action":"list","path":"shop_data"}`で取得し、子directoryは`shop_data/weapons`のように`/`で指定する。解決先はactive generationの承認済みsettingsのshop rootに固定される。応答は`{"entries":[{"name":"weapons","isDirectory":true}]}`と同形で、子一覧には商品file名（`.yml`付き）も含む。各segmentが`a-z0-9_`、完全IDが256文字以下のdirectoryと、タブ配下の商品fileだけを返し、不正名・非yml・保護名・linkは除外する。rootの`list`（空path）にもshop_dataの存在情報を含む。shop_dataの`read`/`server-read`や書込みをこの入口へ送ることはできない。
 
 P内部の承認済み設定は既存`RuntimeControl.configure_postgresql`でメモリへ登録し、同じRegistryを`supervise(..., registry=registry)`へ渡す。未完了Hが残る停止枠も登録できるが、この登録ではSQLや回収を実行しない。標準Supervisorがsingleton lockを取得し、起動記録を更新した後、IPC要求の受付前に元Hの終端と閉門を確認する。管理wireからbackendや秘密を登録する入口は設けない。再起動後の一般的なRegistry復旧待ちを、H閉門だけで正常状態へ変更しない。
 

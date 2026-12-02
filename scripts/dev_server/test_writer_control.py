@@ -131,6 +131,14 @@ class WriterControlTests(unittest.TestCase):
     def status(self):
         return self.fixture.command("status", {"instanceId": "persistent-01"})["instances"][0]
 
+    def test_running_sqlite_shop_keeps_file_read_write_and_list(self):
+        self.open()
+        self.assertTrue(self.io("write", path="shop_data/weapons/sword.yml", text="price: 1")["ok"])
+        result = self.io("list", path="shop_data/weapons")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([dict(name="sword.yml", isDirectory=False)], result["result"]["entries"])
+        self.assertEqual("price: 1", self.io("read", path="shop_data/weapons/sword.yml")["result"]["text"])
+
     def test_status_file_io_and_actual_api_do_not_enumerate_unrelated_tree(self):
         target = self.generation / "config/SushiEricServerMod/item_data/shared.yml"
         target.parent.mkdir(parents=True)

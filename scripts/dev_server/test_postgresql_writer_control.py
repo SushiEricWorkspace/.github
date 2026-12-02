@@ -4,6 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -510,6 +511,8 @@ class WriterTests(RegistryFixture, unittest.TestCase):
                     dict(action="read", path=None),
                     dict(action="move", path="item_data/a.yml", destination=True),
                     dict(action="read", path="shop_history/2026-12-01.yml"),
+                    dict(action="list", path="shop_data"),
+                    dict(action="list", path="shop_data/weapons"),
                     dict(action="list", path="player_data"),
                     dict(action="delete-directory", path="shop_data")):
             with self.assertRaises(RegistryError):
@@ -568,12 +571,178 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.open()
         result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="")))
         self.assertTrue(result["ok"], result)
-        self.assertNotIn("shop_data", {e["name"] for e in result["result"]["entries"]})
+        self.assertIn("shop_data", {e["name"] for e in result["result"]["entries"]})
         operation, req = self.host_request()
         self.failure = "reply"
         self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), operation)["ok"])
         result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="")))
         self.assertFalse(result["ok"])
+
+    def test_shop_list_returns_only_public_ids_without_reading_definitions(self):
+        self.open()
+        shop = self.destination / "config/SushiEricServerMod/shop_data"
+        weapons = shop / "weapons"
+        (weapons / "blades").mkdir(parents=True)
+        for name in ("sword_01.yml", "directory-data.yml", ".shop-writing-test.tmp",
+                     "Bad.yml", "two.parts.yml", "bad-name.yml", "note.txt", "upper.YML"):
+            (weapons / name).write_text("本文はHだけが読む", encoding="utf-8")
+        for name in ("Bad", ".private", "bad-name"):
+            (weapons / name).mkdir()
+        (shop / "orphan.yml").write_text("タブ外の商品は無効", encoding="utf-8")
+        original_open = Path.open
+
+        def no_definition_read(path, *args, **kwargs):
+            self.assertFalse(path.is_relative_to(shop), "listがshop本文を開きました")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", no_definition_read):
+            for path, entries in (("shop_data", [dict(name="weapons", isDirectory=True)]),
+                                  ("shop_data/weapons", [dict(name="blades", isDirectory=True),
+                                                         dict(name="sword_01.yml", isDirectory=False)]),
+                                  ("shop_data/weapons/blades", []), ("shop_data/missing", [])):
+                with self.subTest(path=path):
+                    result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path=path)))
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(dict(entries=entries), result["result"])
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_shop_list_filters_links_and_refuses_link_targets(self):
+        self.open()
+        shop = self.destination / "config/SushiEricServerMod/shop_data"
+        (shop / "weapons").mkdir()
+        outside = self.destination / "outside"
+        outside.mkdir()
+        original = outside / "hidden.yml"
+        original.write_text("秘密", encoding="utf-8")
+        os.link(original, shop / "weapons/linked.yml")
+        link = shop / "linked"
+        if os.name == "nt":
+            result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                                    capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        try:
+            for path, entries in (("shop_data", [dict(name="weapons", isDirectory=True)]),
+                                  ("shop_data/weapons", [])):
+                result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path=path)))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(dict(entries=entries), result["result"])
+            for path in ("shop_data/linked", "shop_data/linked/sub"):
+                result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path=path)))
+                self.assertEqual("PATH_DENIED", result["error"]["code"], result)
+                self.assertTrue(result["error"]["rejectedBeforeEffect"])
+        finally:
+            link.rmdir() if os.name == "nt" else link.unlink()
+
+    def test_shop_list_filters_names_rejected_by_relative_path_contract(self):
+        self.open()
+        directory = self.destination / "config/SushiEricServerMod/shop_data/weapons"
+        directory.mkdir()
+        product = directory / "sword.yml"
+        product.write_text("price: 1", encoding="utf-8")
+        entries = [product, directory / "bad:name.yml", directory / "bad\nname.yml"]
+        with patch.object(Path, "iterdir", return_value=iter(entries)):
+            result = self.invoke("writer-io", dict(self.binding,
+                                 request=dict(action="list", path="shop_data/weapons")))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([dict(name="sword.yml", isDirectory=False)], result["result"]["entries"])
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_shop_list_rejects_aliases_generation_and_caller_root_before_listing(self):
+        self.open()
+        requests = [dict(action="list", path=path) for path in (
+            "Shop_data", "shop_data/../item_data", "shop_data//weapons", "shop_data/./weapons",
+            "shop_data\\weapons", "shop_data/Weapons", "shop_data/weapons.", "shop_data/con",
+            "shop_data/two.parts", "shop_data/" + "a" * 257,
+            "generations/other/config/SushiEricServerMod/shop_data", "shop_data/weapons/sword.yml")]
+        requests += [dict(action="list", path="shop_data", root=str(self.destination)),
+                     dict(action="read", path="shop_data/weapons/sword.yml"),
+                     dict(action="server-read", path="config/SushiEricServerMod/shop_data/weapons/sword.yml")]
+        with patch.object(Path, "iterdir", side_effect=AssertionError("拒否前に列挙しました")):
+            for req in requests:
+                with self.subTest(req=req):
+                    result = self.invoke("writer-io", dict(self.binding, request=req))
+                    self.assertFalse(result["ok"], result)
+                    self.assertTrue(result["error"].get("rejectedBeforeEffect"), result)
+            result = self.invoke("writer-io", dict(self.binding, expectedGeneration="other",
+                                                 request=dict(action="list", path="shop_data")))
+            self.assertFalse(result["ok"], result)
+        self.assertEqual(1, len(self.children[0].sent))
+
+    def test_shop_list_requires_active_generation_and_approved_settings(self):
+        self.open()
+        active = self.destination.parent.parent / "active.json"
+        original = active.read_bytes()
+        active.write_bytes(canonical(dict(version=1, generationId="other", artifactId=self.request["artifactId"])))
+        try:
+            with patch.object(Path, "iterdir", side_effect=AssertionError("別世代を列挙しました")):
+                result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data")))
+            self.assertEqual("RECOVERY_REQUIRED", result["error"]["code"], result)
+        finally:
+            active.write_bytes(original)
+        settings = self.destination / "postgresql.json"
+        original = settings.read_bytes()
+        changed = json.loads(original)
+        changed["shop"]["root"] = str(self.destination / "other")
+        settings.write_bytes(canonical(changed))
+        try:
+            with patch.object(Path, "iterdir", side_effect=AssertionError("未承認rootを列挙しました")):
+                result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data")))
+            self.assertFalse(result["ok"], result)
+        finally:
+            settings.write_bytes(original)
+
+    def test_shop_list_rejects_lookup_unknown_closing_closed_and_pending(self):
+        self.open()
+        control = self.registry.writer.postgresql
+        with self.registry.transaction(read_only=True) as connection:
+            meta = control._get(connection, self.payload["sessionId"])
+        original = deepcopy(meta)
+        for change in (dict(access="lookup"), dict(resourceState="UNKNOWN"), dict(resourceState="CLOSING"),
+                       dict(resourceState="CLOSED"), dict(pending=str(uuid.uuid4()))):
+            with self.subTest(change=change):
+                meta.update(change)
+                control._save(meta)
+                try:
+                    with patch.object(Path, "iterdir", side_effect=AssertionError("状態拒否前に列挙しました")):
+                        result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data")))
+                    self.assertEqual("WRITER_PENDING", result["error"]["code"], result)
+                    self.assertTrue(result["error"]["rejectedBeforeEffect"])
+                finally:
+                    meta.update({k: original[k] for k in change})
+                    control._save(meta)
+
+    def test_shop_list_filters_ids_over_host_limit(self):
+        self.open()
+        shop = self.destination / "config/SushiEricServerMod/shop_data"
+        parent = "a" * 128
+        directory = shop / parent
+        directory.mkdir()
+        valid = "b" * 127
+        (directory / (valid + ".yml")).write_text("商品", encoding="utf-8")
+        (directory / (valid + "b.yml")).write_text("長すぎる商品ID", encoding="utf-8")
+        (directory / valid).mkdir()
+        (directory / (valid + "b")).mkdir()
+        result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data/" + parent)))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([dict(name=valid, isDirectory=True), dict(name=valid + ".yml", isDirectory=False)],
+                         result["result"]["entries"])
+    def test_shop_list_expired_lease_is_rejected_before_listing(self):
+        self.open()
+        self.now += 100
+        with patch.object(Path, "iterdir", side_effect=AssertionError("失効後に列挙しました")):
+            result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data")))
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["error"]["rejectedBeforeEffect"])
+
+    @unittest.skipUnless(os.name == "nt", "Windowsの大文字小文字alias検査")
+    def test_shop_list_rejects_case_alias_to_existing_directory(self):
+        self.open()
+        (self.destination / "config/SushiEricServerMod/shop_data/Weapons").mkdir()
+        result = self.invoke("writer-io", dict(self.binding, request=dict(action="list", path="shop_data/weapons")))
+        self.assertEqual("PATH_DENIED", result["error"]["code"], result)
+        self.assertTrue(result["error"]["rejectedBeforeEffect"])
 
     def test_old_cleanup_cannot_close_successor_m_gate(self):
         self.open()
