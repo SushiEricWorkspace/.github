@@ -1,6 +1,5 @@
 """固定bundleの起動/停止。世代構築はGenerationControlで行う。"""
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
 import errno
 import json
 import os

@@ -17,8 +17,8 @@ from .build_inputs import canonical, digest, regular_bytes
 from .local_ipc import decode, plain_path, require_private
 from .mod_control_startup import _Startup, _admission, _change
 from .mod_control_transport import ModControlTransport, _WindowsNative
-from .registry import RegistryError, fields, identifier, require
-from .runtime_bundle import _read_managed_profile, _expand_managed_launch, verify_bundle, require_data_generation
+from .registry import RegistryError, fields, require
+from .runtime_bundle import _read_managed_profile, _expand_managed_launch, verify_bundle
 
 
 MAX_APPROVAL = wire.MAX_BODY_V3
