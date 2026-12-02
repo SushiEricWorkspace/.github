@@ -204,7 +204,7 @@ def run(args):
             original_h = control._get(connection, binding["sessionId"])["writerProcess"]
         finish_normal(normal("REJECTED"), 2)
 
-        def reject_direct_writes():
+        def reject_direct_writes(*, before_effect=True):
             before = sql("SELECT count(*)||':'||coalesce(sum(revision),0) FROM shop_stocks;", "allocation_new")
             for request in (dict(action="write", path="shop_data/fixture/apple.yml", text="changed"),
                             dict(action="write", path="item_data/new.yml", text="changed"),
@@ -214,7 +214,9 @@ def run(args):
                             dict(action="api", message={}), dict(action="database", message={}),
                             dict(action="read", path="shop_data/fixture/apple.yml")):
                 result = invoke("writer-io", dict(binding, request=request))
-                assert not result["ok"] and result["error"]["rejectedBeforeEffect"], result
+                assert not result["ok"], result
+                if before_effect:
+                    assert result["error"]["rejectedBeforeEffect"], result
             assert before == sql("SELECT count(*)||':'||coalesce(sum(revision),0) FROM shop_stocks;", "allocation_new")
 
         reject_direct_writes()
@@ -305,7 +307,16 @@ def run(args):
 
         # P監督の中断とHのEOF終端を分け、未回収行を新Registryの標準起動で回収する。
         binding, payload = opening()
-        assert invoke("writer-open", payload)["ok"]
+        opened = invoke("writer-open", payload)
+        assert opened["ok"], opened
+        point = json.loads(opened["result"]["hostResponseJson"])
+        product = host(dict(type=prefix + "HostAdapterAction.Products", ids=["fixture.pear"]))["products"][0]
+        host(dict(type=prefix + "HostAdapterAction.Edit", products=[dict(type=prefix + "HostProductChange.Save",
+            id="fixture.pear", expectedHash=product["definitionSha256"], definition=product["definition"],
+            stock=dict(type=prefix + "HostStockEdit.Unchanged"))]), "edit")
+        original = latest
+        blocked = invoke("recover", dict(token, action="resume", targetOperationId=None, ttlSeconds=3600))
+        assert not blocked["ok"] and blocked["error"]["code"] == "PROOF_REQUIRED", blocked
         abandoned = control.processes[binding["sessionId"]]
         class Interrupted(Exception):
             pass
@@ -352,10 +363,32 @@ def run(args):
         assert recovered_row["state"] == "RECOVERY_REQUIRED" and recovered_row["writers"] == 0
         assert recovered["gateState"] == "CLOSED" and recovered["writerProcess"]["closed"]
         assert recovered["writerProcess"]["creation"] == original_record["writerProcess"]["creation"]
+        checked = invoke("writer-check", dict(binding, originalOperationId=original[0]))
+        assert checked["ok"], checked
+        attached = invoke("writer-open", dict(payload, intent="lookup", originalOperationId=original[0]))
+        assert attached["ok"] and attached["result"]["context"]["access"] == "lookup", attached
+        reject_direct_writes(before_effect=False)
+        denied_list = invoke("writer-io", dict(binding, request=dict(action="list", path="shop_data")))
+        assert not denied_list["ok"], denied_list
+        lookup = invoke("writer-io", dict(binding, request=dict(action="host-lookup",
+            originalOperationId=original[0], requestJson=original[1])))
+        assert lookup["ok"], lookup
+        assert json.loads(lookup["result"]["lookupResponseJson"])["outcome"] == "COMPLETE", lookup
+        with registry.transaction(read_only=True) as connection:
+            assert registry._instance(connection, token["instanceId"])["state"] == "RECOVERY_REQUIRED"
+        assert invoke("writer-close", dict(binding, drained=True, disconnected=True))["ok"]
+        resumed = invoke("recover", dict(token, action="resume", targetOperationId=None, ttlSeconds=3600))
+        assert resumed["ok"] and resumed["result"]["recovered"], resumed
+        with registry.transaction(read_only=True) as connection:
+            restored = dict(registry._instance(connection, token["instanceId"]))
+        assert restored["state"] == "READY" and restored["lease"] == token["leaseId"]
+        assert restored["epoch"] == token["epoch"] and restored["generation"] == token["expectedGeneration"]
+        assert sql("SELECT NOT has_database_privilege('allocation_game','allocation_new','CONNECT');") == "t"
         results["writerSession"] = dict(singleH=True, repeatedSave=True, readOnlyLookup=True,
             beforeReadyRejectedAndClosed=True, whileHeldGameRejected=True, afterUnlockGameAccepted=True,
             grantExpiryRejectedAndClosed=True, freshRegistryBootRecoveredBeforeAccept=True,
             expiredCreationGuardDidNotSpawn=True,
+            liveHRecoverRejected=True, originalLookupAfterRestart=True, normalPgRecoverPreservesLease=True,
             competitionEntry="PostgresWriterHost.beginGame（Minecraft server本体の起動は対象外）")
         print("単一H連続保存・正式lookup・通常ゲームadmission競合3境界・実CONNECT閉門: 成功", flush=True)
 

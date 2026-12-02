@@ -259,11 +259,11 @@ class Registry:
         require(row is not None, "NOT_FOUND", "instanceが登録されていません")
         return row
 
-    def _token(self, row, payload, *, allow_expired=False):
+    def _token(self, row, payload, *, allow_expired=False, allow_recovery=False):
         require(type(payload["epoch"]) is int and payload["epoch"] == row["epoch"]
                 and type(payload["leaseId"]) is str and payload["leaseId"] == row["lease"]
                 and row["lease"] is not None, "STALE_LEASE", "leaseIdまたはepochが古いです")
-        require(row["state"] != "RECOVERY_REQUIRED", "RECOVERY_REQUIRED", "復旧照合が必要です")
+        require(allow_recovery or row["state"] != "RECOVERY_REQUIRED", "RECOVERY_REQUIRED", "復旧照合が必要です")
         require(allow_expired or row["expires"] > self.clock(), "LEASE_EXPIRED", "期限切れは自動回収しません。復旧・引継ぎを確認してください")
         require(payload["expectedGeneration"] == row["generation"], "STALE_GENERATION", "期待世代が一致しません")
 
@@ -320,6 +320,10 @@ class Registry:
             return result
 
     def _execute(self, command, payload, *, operation_id, dry_run):
+        if command == "recover" and type(payload) is dict and payload.get("instanceId") in self.runtime.postgresql \
+                and payload.get("action") == "resume" and payload.get("targetOperationId") is None:
+            from .postgresql_recovery import recover
+            return recover(self.runtime, payload, operation_id, dry_run)
         if command == "gametest":
             return self.gametest.execute(payload, operation_id=operation_id, dry_run=dry_run)
         if command == "snapshot":

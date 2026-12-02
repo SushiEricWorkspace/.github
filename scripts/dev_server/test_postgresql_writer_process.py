@@ -98,6 +98,18 @@ while True:
         child = self.child(source)
         self.assertEqual(0, child.finish(time.monotonic() + 10))
 
+    def test_eof_close_error_does_not_hide_confirmed_process_exit(self):
+        child = self.child("import sys; sys.stdin.buffer.read()")
+        close = child._close_fd
+        def lost(name):
+            close(name)
+            if name == "output":
+                raise OSError("close後の報告失敗")
+        with patch.object(child, "_close_fd", side_effect=lost):
+            self.assertEqual(0, child.finish(time.monotonic() + 10))
+        self.assertTrue(child.closed)
+        self.assertTrue(child.cleanup_failed)
+
     def test_exited_process_remains_known_when_handle_cleanup_fails(self):
         child = self.child("import sys; sys.stdin.buffer.read()")
         close = child.process.close
