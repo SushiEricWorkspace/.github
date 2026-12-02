@@ -322,10 +322,11 @@ class RuntimeControl:
                 open_operation_id=open_operation_id, ready=ready, deadline=deadline,
                 prepare=True, create=True, startup=True, connect=True, grant=True, acknowledge=True, record_proof=True)
 
-    @staticmethod
-    def _offline_start_input(payload, operation_id, dry_run):
+    def _offline_start_input(self, payload, operation_id, dry_run):
         """公開受付で入力を固定し、GC照合前から使う単一期限とcanonicalを返す。"""
         started = time.monotonic()
+        require(not (type(payload) is dict and payload.get("instanceId") in self.postgresql),
+                "INVALID_INPUT", "PGは旧Ready packetではなく通常startで照合してください")
         try:
             payload = deepcopy(payload)
             fields(payload, TOKEN | {'timeoutSeconds', 'openOperationId', 'readOperationId', 'ready'})
@@ -625,8 +626,12 @@ class RuntimeControl:
             require(value is not None, "PROOF_REQUIRED", "起動記録がありません")
             return (json.loads(value[0]), value[0]) if with_record else json.loads(value[0])
 
-    @staticmethod
-    def _offline_start_guard(connection, row):
+    def _offline_start_guard(self, connection, row):
+        if row["id"] in self.postgresql:
+            require(not connection.execute("SELECT 1 FROM runtime_operations WHERE instance=? AND status!='COMPLETED'",
+                                           (row["id"],)).fetchone(),
+                    "RECOVERY_REQUIRED", "未照合のPG runtime操作があります")
+            return
         operations = connection.execute("SELECT response FROM runtime_operations WHERE instance=? AND command='offline-open' AND status='COMPLETED'",
                                         (row['id'],)).fetchall()
         require(not any(json.loads(operation['response']).get('termination', {}).get('generationId') == row['generation']
@@ -690,7 +695,9 @@ class RuntimeControl:
                     previous = self._load_run(row)
                     require(previous.get("jvmAndChildrenExited") and previous.get("runtimeSaveCompleted"),
                             "PROOF_REQUIRED", "前runの正常停止・保存終了を確認できません")
-                    require(self.process_adapter.identity(previous["identity"]["pid"]) is None,
+                    gone = (runtime_process.recorded_gone(previous["creation"], previous["identity"], previous["nonce"])
+                            if row["id"] in self.postgresql else self.process_adapter.identity(previous["identity"]["pid"]) is None)
+                    require(gone,
                             "PROCESS_MISMATCH", "前runのPIDが存在します。PID再利用も自動許可しません")
                 manifest = verify_bundle(generation / "runtime")
                 require_data_generation(manifest, row["generation"])

@@ -383,6 +383,19 @@ else:
                 observe()
 
 
+def recorded_gone(creation: dict, expected: dict | None, nonce: str) -> bool:
+    """元boot/process/groupの終端だけを観測し、現在の別PID/groupを採用・停止しない。"""
+    require(type(creation.get("pid")) is int and creation["pid"] > 0
+            and (expected is None or expected.get("pid") == creation["pid"]),
+            "PROCESS_UNVERIFIED", "元processの開始記録が一致しません")
+    if expected is not None and expected.get("bootId") is not None:
+        require(type(expected["bootId"]) is str and expected["bootId"], "PROCESS_UNVERIFIED", "元bootが不正です")
+        if expected["bootId"] != boot_id():
+            return True
+    actual = identity(creation["pid"])
+    return (actual is None or expected is not None and actual != expected) and not recorded_members(creation, nonce)
+
+
 def recorded_members(creation: dict, nonce: str) -> list[int]:
     """記録済み所有groupの生存PIDを読む。groupの引継ぎ・終了は行わない。"""
     supported_os()

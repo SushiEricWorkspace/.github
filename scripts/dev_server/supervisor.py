@@ -76,7 +76,7 @@ def supervise(root: Path, *, approval_file=None, approval_sha256=None, registry=
     with private_lock(root / "manager" / "locks" / "supervisor.lock"):
         with listener(root) as server:
             boot = registry.begin_supervision()
-            registry.writer.postgresql.recover()
+            registry.writer.postgresql.recover(strict=False)
             print(encode({"ok": True, "result": {"supervisor": "ready", "bootId": boot, "pid": os.getpid()}}).decode(), flush=True)
             stopping = threading.Event()
 
@@ -102,7 +102,7 @@ def supervise(root: Path, *, approval_file=None, approval_sha256=None, registry=
                     connection = server.accept(timeout=0.25)
                     if connection is not None:
                         workers.submit(handle, connection)
-            registry.writer.postgresql.recover()
+            registry.writer.postgresql.recover(strict=False)
 
 
 def new_request(command: str, payload: dict, *, operation_id: str | None = None, dry_run: bool = False) -> dict:

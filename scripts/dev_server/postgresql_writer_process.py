@@ -158,9 +158,11 @@ class PostgresWriterProcess:
     def finish(self, deadline):
         if self.closed:
             return self.exit_code
-        self._close_fd("output")
-        self._close_fd("child_input")
-        self._close_fd("child_output")
+        for name in ("output", "child_input", "child_output"):
+            try:
+                self._close_fd(name)
+            except OSError:
+                self.cleanup_failed = True
         if self.process.pid is not None:
             if os.name == "nt" and not self.started and self.process.stage != "RUNNING":
                 # resume前の生成失敗だけを、保持した本人handleで終了させる。

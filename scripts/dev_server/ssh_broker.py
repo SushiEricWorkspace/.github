@@ -144,9 +144,15 @@ class Broker:
                 result = self._result(command, payload, operation)
             elif command == "open":
                 token = {key: payload[key] for key in TOKEN_FIELDS}
-                checked = self._result("lease-check", dict(token, owner=payload["owner"]), uuid.uuid4().hex)
                 pg = payload.get("writerMode") == "offline-pg"
-                require((checked["state"] in {"READY", "LEASED_STOPPED"} if pg else
+                lookup = pg and payload["intent"] == "lookup"
+                if lookup:
+                    checked = self._result("status", dict(instanceId=self.instance), uuid.uuid4().hex)["instances"][0]
+                    require(checked["owner"] == payload["owner"], "OWNER_MISMATCH", "元lookupの貸出ownerが一致しません")
+                else:
+                    checked = self._result("lease-check", dict(token, owner=payload["owner"]), uuid.uuid4().hex)
+                require((checked["state"] in ({"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"} if lookup
+                                             else {"READY", "LEASED_STOPPED"}) if pg else
                          checked["state"] == "RUNNING" and checked["runId"] == payload["runId"] and checked["nonce"] == payload["nonce"]
                          and not any(item["status"] == "UNKNOWN" for item in checked["writerSessions"])),
                         "STALE_RUN", "貸出に固定した起動を確認できません")

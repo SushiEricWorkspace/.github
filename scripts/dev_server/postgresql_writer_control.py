@@ -61,18 +61,19 @@ class PostgresqlWriterControl:
             connection.execute("UPDATE runtime_operations SET response=? WHERE id=?",
                                (json.dumps(meta), self.key(meta["sessionId"])))
 
-    def _bound(self, payload, *, closing=False):
+    def _bound(self, payload, *, closing=False, observing=False):
         with self.registry.transaction(read_only=True) as connection:
             row = dict(self.registry._instance(connection, payload["instanceId"]))
-            self.registry._token(row, payload, allow_expired=closing)
+            self.registry._token(row, payload, allow_expired=closing, allow_recovery=closing or observing)
         require(row["generation_bound"] and row["generation"] is not None
-                and row["state"] in {"READY", "LEASED_STOPPED"} and not row["pending"] and not row["children"],
+                and row["state"] in ({"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"} if closing or observing
+                                     else {"READY", "LEASED_STOPPED"}) and not row["pending"] and not row["children"],
                 "INVALID_STATE", "停止済みPG世代と未完了操作不在が必要です")
         require(row["id"] in self.registry.runtime.postgresql, "PROFILE_REQUIRED", "独立承認PG設定が必要です")
         return row
 
-    def _session(self, payload, *, closing=False):
-        row = self._bound(payload, closing=closing)
+    def _session(self, payload, *, closing=False, observing=False):
+        row = self._bound(payload, closing=closing, observing=observing)
         with self.registry.transaction(read_only=True) as connection:
             meta = self._get(connection, payload["sessionId"])
         require(meta["instanceId"] == row["id"] and meta["leaseId"] == row["lease"]
@@ -86,6 +87,8 @@ class PostgresqlWriterControl:
                                           "generation", "artifactId", "sessionId", "binding", "access", "resourceState")}
 
     def _pg(self, meta, *, advancing=False):
+        require(meta["instanceId"] in self.registry.runtime.postgresql,
+                "PROFILE_REQUIRED", "元Hの独立承認PG設定が必要です")
         pg = self.registry.runtime.postgresql[meta["instanceId"]]
         with self.registry.transaction(read_only=True) as connection:
             row = dict(self.registry._instance(connection, meta["instanceId"]))
@@ -106,7 +109,8 @@ class PostgresqlWriterControl:
             with self.registry.transaction(read_only=True) as connection:
                 self.registry._token(self.registry._instance(connection, meta["instanceId"]),
                                      dict(leaseId=meta["leaseId"], epoch=meta["epoch"],
-                                          expectedGeneration=meta["generation"]))
+                                          expectedGeneration=meta["generation"]),
+                                     allow_recovery=meta["access"] == "lookup")
         return pg, generation, settings, request
 
     def _connect(self, meta, enabled, deadline):
@@ -139,9 +143,7 @@ class PostgresqlWriterControl:
             elif meta.get("creation"):
                 # 再起動時は記録済みgroupを観測するだけで、引継ぎ/killを行わない。
                 while True:
-                    actual = runtime_process.identity(meta["creation"]["pid"])
-                    alive = actual is not None and (meta["identity"] is None or actual == meta["identity"])
-                    if not alive and not runtime_process.recorded_members(meta["creation"], meta["processNonce"]):
+                    if runtime_process.recorded_gone(meta["creation"], meta["identity"], meta["processNonce"]):
                         break
                     require(time.monotonic() < deadline, "WRITER_PENDING", "元Hの所有processが残っています")
                     time.sleep(0.01)
@@ -207,9 +209,9 @@ class PostgresqlWriterControl:
         return response
 
     def _open(self, payload, operation, fingerprint, deadline, dry):
-        row = self._bound(payload)
+        row = self._bound(payload, observing=payload["intent"] == "lookup")
         if payload["intent"] == "lookup":
-            _, meta = self._session(payload)
+            _, meta = self._session(payload, observing=True)
             self._original(meta, payload["originalOperationId"])
             if dry:
                 return dict(dryRun=True, wouldExecute="writer-open")
@@ -371,8 +373,8 @@ class PostgresqlWriterControl:
         return response
 
     def _io(self, payload, operation, fingerprint, deadline, dry):
-        row, meta = self._session(payload)
         req = payload["request"]
+        row, meta = self._session(payload, observing=req.get("action") == "host-lookup")
         require(type(req.get("action")) is str, "INVALID_INPUT", "actionが必要です")
         if req["action"] in {"read", "list", "server-read"}:
             require(meta["access"] == "edit" and meta["resourceState"] == "OPEN" and not meta["pending"],
@@ -452,14 +454,15 @@ class PostgresqlWriterControl:
         self._finish(meta, deadline)
         pg = self.registry.runtime.postgresql[meta["instanceId"]]
         row = self._bound(dict(instanceId=meta["instanceId"], leaseId=meta["leaseId"],
-                               epoch=meta["epoch"], expectedGeneration=meta["generation"]))
+                               epoch=meta["epoch"], expectedGeneration=meta["generation"]), observing=True)
         _, allocation = pg.settings(row, self.registry.runtime._paths(row["id"]) / "generations" / row["generation"])
         # 閉じた元sessionの同一予約だけを再取得し、書込Hは生成しない。
         with self.registry.transaction() as connection:
             row = self.registry._instance(connection, meta["instanceId"])
             require(not any(row[k] for k in ("writers", "children", "pending"))
-                    and row["state"] in {"READY", "LEASED_STOPPED"}, "WRITER_PENDING", "lookup開始前に枠が変わりました")
-            self.registry._token(row, dict(instanceId=meta["instanceId"], leaseId=meta["leaseId"], epoch=meta["epoch"], expectedGeneration=meta["generation"]))
+                    and row["state"] in {"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"}, "WRITER_PENDING", "lookup開始前に枠が変わりました")
+            self.registry._token(row, dict(instanceId=meta["instanceId"], leaseId=meta["leaseId"], epoch=meta["epoch"], expectedGeneration=meta["generation"]),
+                                 allow_recovery=True)
             require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND operation!=?",
                     (row["id"], allocation["operationId"])).fetchone(),
                     "WRITER_PENDING", "lookup開始前に競合する予約があります")
@@ -530,6 +533,8 @@ class PostgresqlWriterControl:
         deadline = time.monotonic() + seconds
         encode(dict(version=1, command=command, operationId=operation, payload=payload, dryRun=dry))
         fingerprint = digest(canonical(dict(command=command, payload=payload)))
+        observing = (command == "writer-check" or command == "writer-open" and payload["intent"] == "lookup"
+                     or command == "writer-io" and payload["request"].get("action") == "host-lookup")
         require(type(payload["instanceId"]) is str and payload["instanceId"] in self.locks,
                 "INVALID_INPUT", "既知のinstanceIdが必要です")
         lock = self.locks[payload["instanceId"]]
@@ -544,7 +549,7 @@ class PostgresqlWriterControl:
                     require(not connection.execute("SELECT 1 FROM runtime_operations WHERE id=?", (self.key(payload["sessionId"]),)).fetchone(),
                             "STALE_WRITER", "H sessionIdは再利用しません")
             if cached:
-                self._session(payload, closing=command == "writer-close")
+                self._session(payload, closing=command == "writer-close", observing=observing)
                 require(cached["session"] == payload["sessionId"] and cached["fingerprint"] == fingerprint,
                         "OPERATION_CONFLICT", "同IDへ別の要求を指定できません")
                 with self.writer.database_lock:
@@ -554,7 +559,7 @@ class PostgresqlWriterControl:
                 require(payload["intent"] != "lookup" or "originalOperationId" in payload,
                         "INVALID_INPUT", "lookup attachには元Edit IDが必要です")
                 return self._open(payload, operation, fingerprint, deadline, dry)
-            _, meta = self._session(payload, closing=command == "writer-close")
+            _, meta = self._session(payload, closing=command == "writer-close", observing=observing)
             if command == "writer-io":
                 return self._io(payload, operation, fingerprint, deadline, dry)
             if command == "writer-close":
@@ -590,20 +595,31 @@ class PostgresqlWriterControl:
             session = meta["sessionId"]
             if time.monotonic() < self.cleanup_after.get(session, 0):
                 continue
-            child = self.processes.get(session)
-            with self.registry.transaction(read_only=True) as connection:
-                row = self.registry._instance(connection, meta["instanceId"])
-                expired = row["expires"] <= self.registry.clock()
-            alive = child is not None and not child.closed and child.process.pid is not None and child.process.poll() is None
-            if alive and meta["resourceState"] == "OPEN" and not expired:
-                caller = self.writer.process_adapter.identity(meta["caller"]["pid"])
-                if caller == meta["caller"]:
-                    continue
+            if meta["instanceId"] not in self.registry.runtime.postgresql:
+                self.cleanup_after[session] = time.monotonic() + 5
+                continue
+            try:
+                child = self.processes.get(session)
+                with self.registry.transaction(read_only=True) as connection:
+                    expires = self.registry._instance(connection, meta["instanceId"])["expires"]
+                alive = child is not None and not child.closed and child.process.pid is not None and child.process.poll() is None
+                if alive and meta["resourceState"] == "OPEN" and expires > self.registry.clock():
+                    caller = self.writer.process_adapter.identity(meta["caller"]["pid"])
+                    if caller == meta["caller"]:
+                        continue
+            except (OSError, ValueError, RegistryError, TimeoutError):
+                self.cleanup_after[session] = time.monotonic() + 5
+                continue
             lock = self.locks[meta["instanceId"]]
             if not lock.acquire(blocking=False):
                 continue
             try:
-                self._finish(meta, time.monotonic() + 5)
+                with self.registry.transaction(read_only=True) as connection:
+                    current = self._get(connection, session)
+                    row = self.registry._instance(connection, meta["instanceId"])
+                    if current["revision"] != meta["revision"] or row["expires"] != expires:
+                        continue
+                self._finish(current, time.monotonic() + 5)
                 self.cleanup_after.pop(session, None)
             except (OSError, ValueError, RegistryError, TimeoutError):
                 self.cleanup_after[session] = time.monotonic() + 5
@@ -611,12 +627,17 @@ class PostgresqlWriterControl:
                 lock.release()
             return
 
-    def recover(self, instance=None):
+    def recover(self, instance=None, *, strict=True):
         with self.registry.transaction(read_only=True) as connection:
             rows = connection.execute("SELECT response FROM runtime_operations WHERE command=? AND status!='COMPLETED'", (COMMAND,)).fetchall()
         for row in rows:
             meta = json.loads(row[0])
             if instance is not None and meta["instanceId"] != instance:
                 continue
-            require(meta["instanceId"] in self.registry.runtime.postgresql, "PROFILE_REQUIRED", "未閉門Hの承認PG設定が必要です")
-            self._finish(meta, time.monotonic() + 5)
+            try:
+                require(meta["instanceId"] in self.registry.runtime.postgresql, "PROFILE_REQUIRED", "未閉門Hの承認PG設定が必要です")
+                self._finish(meta, time.monotonic() + 5)
+            except (OSError, ValueError, RegistryError, TimeoutError):
+                self.cleanup_after[meta["sessionId"]] = time.monotonic() + 5
+                if strict:
+                    raise
