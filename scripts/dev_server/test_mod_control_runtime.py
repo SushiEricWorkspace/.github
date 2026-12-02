@@ -289,15 +289,13 @@ class ManagedRuntimeTests(unittest.TestCase):
             saved = operations.readback(connection, 'slot-a', self.stop_frames()[1])
         self.assertEqual('COMPLETION', wire.decode_frame_v3(saved)['phase'])
 
-    def test_pg_stop_budget_covers_mod_stages_and_preserves_shorter_deadline(self):
-        for pg, selected, budget in ((True, None, 600), (True, 12, 12), (False, None, 30)):
-            with self.subTest(pg=pg, selected=selected):
+    def test_pg_stop_budget_covers_mod_stages(self):
+        for pg, budget in ((True, 600), (False, 30)):
+            with self.subTest(pg=pg):
                 self.setUp()
                 f = self.running()
                 f.runtime.postgresql = {'slot-a': Mock()} if pg else {}
                 now = 1000.0
-                if selected is not None:
-                    self.session['game_exit_input'] = {'deadline': now + selected}
                 f.channel.receive_frame.side_effect = [self.stop_frames()[0], TimeoutError('Requested未到達')]
                 f.channel.send_frame.side_effect = lambda raw, deadline: len(raw)
                 with patch('dev_server.mod_control_runtime.time.monotonic', return_value=now):

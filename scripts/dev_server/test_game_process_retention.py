@@ -136,13 +136,13 @@ class GameProcessTests(unittest.TestCase):
             self.process.poll.side_effect = poll
         self.rejected(change, observe=True)
 
-    def test_normal_exit_keeps_owned_handle_and_removes_only_live_reference(self):
+    def test_normal_exit_closes_handle_and_keeps_snapshot_for_final_stop_record(self):
         raw = self.remember()
         self.assertEqual('next-record', self.runtime._wait_exit(self.run, self.process, 10, expected='original'))
         self.assertEqual(0, self.run['exitCode'])
         self.assertTrue(self.run['jvmAndChildrenExited'])
         self.assertNotIn('run-a', self.runtime.processes)
-        self.process.close.assert_not_called()
+        self.process.close.assert_called_once_with()
         self.assertEqual(raw, self.runtime.game_processes['run-a'][1])
         self.assertIs(self.process, self.runtime._game_process(self.run)[0])
 
@@ -224,53 +224,50 @@ class GameProcessRegistryTests(unittest.TestCase):
     def run_record(self, session):
         return json.loads(self.case.query('SELECT record FROM runs WHERE id=?', (session['run'],))[0]['record'])
 
-    def retained(self, session):
-        self.assertIn(session['run'], self.runtime.game_processes)
-        process, snapshot = self.runtime._game_process(self.run_record(session))
-        self.assertFalse(process.closed)
+    def released(self, session):
+        record = self.run_record(session)
+        process = next(p for p in self.f.adapter.created if p.pid == record['identity']['pid'])
+        self.assertTrue(process.closed)
+        self.assertNotIn(session['run'], self.runtime.game_processes)
         self.assertNotIn(session['run'], self.runtime.processes)
-        self.assertEqual(session['context']['owner'], snapshot['owner'])
-        self.assertEqual(session['run'], snapshot['run']['runId'])
-        self.assertEqual(session['save_evidence']['descriptorSha256'], snapshot['descriptorSha256'])
+        self.assertTrue(record['jvmAndChildrenExited'])
+        self.assertEqual(session['context']['owner']['pid'], process.pid)
         self.assertNotIn(self.case.instance, self.managed.sessions)
         self.assertNotIn(self.case.instance, self.managed.startup.sessions)
         self.assertEqual(['GRANT','ACK','BLOCKED','COMPLETION'], self.case.base.trace)
         self.assertEqual(0, self.f.rcon_calls)
-        return process, snapshot
+        return process, record
 
-    def test_direct_stop_retains_original_handle_after_control_release(self):
+    def test_direct_stop_closes_original_handle_after_actual_exit(self):
         session = self.case.base.start()
         original = self.runtime.processes[session['run']]
         self.case.base.stop_ready.set(); self.case.base.save_ready.set(); self.case.join(session)
         self.assertIsNone(session['error'])
-        process, snapshot = self.retained(session)
+        process, snapshot = self.released(session)
         self.assertIs(original, process)
         self.assertEqual('LEASED_STOPPED', self.f.state()['state'])
         self.assertEqual(1, len(self.f.adapter.created))
         with patch.object(self.runtime.process_adapter, 'identity', side_effect=AssertionError('旧PIDを再照会しません')):
-            self.assertIs(original, self.runtime._game_process(self.run_record(session))[0])
+            with self.assertRaises(RegistryError):
+                self.runtime._game_process(self.run_record(session))
 
-    def test_public_stop_and_competing_start_keep_original_handle_and_reservations(self):
+    def test_public_stop_preserves_competing_start_guard_and_releases_handle(self):
         self.case.public_stop()
-        self.retained(self.case.base.session)
+        self.released(self.case.base.session)
         self.assertEqual(1, len(self.f.adapter.created))
 
-    def test_post_commit_timeout_retains_handle_and_allows_independent_next_run(self):
+    def test_post_commit_timeout_releases_handles_and_allows_independent_next_run(self):
         self.case.final_boundary(after_write=True, restart=True)
-        self.assertEqual(2, len(self.runtime.game_processes))
+        self.assertEqual({}, self.runtime.game_processes)
         self.assertEqual(2, len(self.f.adapter.created))
-        for run_id, (process, raw) in self.runtime.game_processes.items():
-            snapshot = json.loads(raw)
-            self.assertEqual(run_id, snapshot['run']['runId'])
-            self.assertEqual(process.pid, snapshot['run']['creation']['pid'])
-            self.assertFalse(process.closed)
-        self.assertEqual(2, len({p.pid for p, _ in self.runtime.game_processes.values()}))
+        self.assertTrue(all(p.closed for p in self.f.adapter.created))
+        self.assertEqual(2, len({p.pid for p in self.f.adapter.created}))
 
-    def test_pre_commit_failure_preserves_original_handle_without_replay(self):
+    def test_pre_commit_failure_preserves_original_snapshot_without_replay(self):
         self.case.final_boundary()
         session = self.case.base.session
         process, _ = self.runtime._game_process(self.run_record(session))
-        self.assertFalse(process.closed)
+        self.assertTrue(process.closed)
         self.assertEqual('RECOVERY_REQUIRED', self.f.state()['state'])
         self.assertTrue(self.case.query('SELECT * FROM reservations'))
         before = self.case.base.channel.send_frame.call_count
@@ -302,7 +299,7 @@ class GameProcessRegistryTests(unittest.TestCase):
         self.assertEqual(1, len(self.f.adapter.created))
         self.assertEqual(['GRANT','ACK','BLOCKED','COMPLETION'], self.case.base.trace)
 
-    def test_nonzero_exit_preserves_handle_and_intent_without_success_or_retry(self):
+    def test_nonzero_exit_closes_handle_and_preserves_intent_without_success_or_retry(self):
         session = self.case.base.start()
         process = self.runtime.processes[session['run']]
         original = self.case.base.exit
@@ -314,7 +311,7 @@ class GameProcessRegistryTests(unittest.TestCase):
         self.case.base.stop_ready.set(); self.case.base.save_ready.set(); self.case.join(session)
         self.assertIsInstance(session['error'], RegistryError)
         self.assertEqual('SAVE_FAILED', session['error'].code)
-        self.assertFalse(process.closed)
+        self.assertTrue(process.closed)
         self.assertIs(process, self.runtime.game_processes[session['run']][0])
         self.assertEqual('RECOVERY_REQUIRED', self.f.state()['state'])
         self.assertEqual(1, self.f.state()['pending'])

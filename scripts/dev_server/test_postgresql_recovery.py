@@ -20,6 +20,7 @@ from .ssh_broker import Broker
 from .test_connection_profiles import example_profile
 from . import test_postgresql_writer_control as writer_fixture
 from . import runtime_process
+from .runtime_control import RuntimeControl
 
 
 class RecoveryTests(writer_fixture.RegistryFixture, unittest.TestCase):
@@ -52,6 +53,43 @@ class RecoveryTests(writer_fixture.RegistryFixture, unittest.TestCase):
         self.assertEqual("READY", after["state"])
         self.assertEqual((before["lease"], before["epoch"], before["generation"]),
                          (after["lease"], after["epoch"], after["generation"]))
+
+    def test_ended_h_allows_profile_registration_after_p_process_restart(self):
+        self.open()
+        original, request = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=request), original)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        with self.registry.transaction() as connection:
+            connection.execute("UPDATE instances SET state='RECOVERY_REQUIRED' WHERE id='persistent-01'")
+        self.registry = Registry(self.root, clock=lambda: self.now)
+        before, calls = self.row(), list(self.backend.calls)
+        self.registry.runtime.configure_postgresql("persistent-01", self.backend, self.backend.game,
+            capacity_approval=self.approval, prepare_timeout_seconds=60)
+        self.assertEqual(calls, self.backend.calls)
+        self.assertEqual(before, self.row())
+        self.assertFalse(self.invoke("writer-open", self.payload)["ok"])
+        with patch.object(self.backend, "runtime_host", side_effect=ContractError("dirty")):
+            self.assertEqual("RECOVERY_REQUIRED", self.recover()["error"]["code"])
+        self.assertEqual(before, self.row())
+        self.assertTrue(self.recover()["ok"])
+        self.assertEqual("READY", self.row()["state"])
+
+    def test_profile_registration_without_pending_h_keeps_live_and_incomplete_guards(self):
+        for state, writers, children, pending, bound in (
+            ("RUNNING", 0, 0, 0, 1), ("STARTING", 0, 0, 0, 1), ("STOPPING", 0, 0, 0, 1),
+            ("RECOVERY_REQUIRED", 1, 0, 0, 1), ("RECOVERY_REQUIRED", 0, 1, 0, 1),
+            ("RECOVERY_REQUIRED", 0, 0, 1, 1), ("RECOVERY_REQUIRED", 0, 0, 0, 0),
+        ):
+            with self.subTest(state=state, writers=writers, children=children, pending=pending, bound=bound):
+                with self.registry.transaction() as connection:
+                    connection.execute("UPDATE instances SET state=?,writers=?,children=?,pending=?,generation_bound=? WHERE id='persistent-01'",
+                                       (state, writers, children, pending, bound))
+                runtime = RuntimeControl(self.registry)
+                with self.assertRaises(RegistryError) as caught:
+                    runtime.configure_postgresql("persistent-01", self.backend, self.backend.game,
+                        capacity_approval=self.approval, prepare_timeout_seconds=60)
+                self.assertEqual("PROFILE_REQUIRED", caught.exception.code)
+                self.assertEqual({}, runtime.postgresql)
 
     def test_recover_rejects_dirty_live_and_old_backend_without_normalizing(self):
         self.restart()
@@ -93,6 +131,38 @@ class RecoveryTests(writer_fixture.RegistryFixture, unittest.TestCase):
             denied = self.invoke("writer-io", dict(self.binding, request=req))
             self.assertFalse(denied["ok"], denied)
         self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+
+    def test_original_lookup_initializes_cold_backend_placement_before_catalog(self):
+        self.open()
+        original, request = self.host_request()
+        self.assertTrue(self.invoke("writer-io", dict(self.binding, request=request), original)["ok"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        self.restart()
+        prepared = False
+        placement, observe = self.backend.verify_placement, self.backend.observe
+
+        def verify_placement(*args, **kwargs):
+            nonlocal prepared
+            result = placement(*args, **kwargs)
+            prepared = True
+            return result
+
+        def cold_catalog(*args, **kwargs):
+            if not prepared:
+                raise AttributeError('cluster_identity')
+            return observe(*args, **kwargs)
+
+        self.assertTrue(self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=original))["ok"])
+        with patch.object(self.backend, "verify_placement", side_effect=verify_placement) as checked, \
+                patch.object(self.backend, "observe", side_effect=cold_catalog):
+            result = self.invoke("writer-io", dict(self.binding, request=dict(action="host-lookup",
+                originalOperationId=original, requestJson=request["requestJson"])))
+        self.assertTrue(result["ok"], result)
+        checked.assert_called_once()
+        self.assertEqual("COMPLETE", json.loads(result["result"]["lookupResponseJson"])["outcome"])
+        self.assertTrue(self.children[-1].lookup)
+        self.assertEqual([], self.children[-1].sent)
+        self.assertFalse(self.backend.connected)
 
     def test_lookup_recovery_still_rejects_wrong_token_body_and_expiry(self):
         self.open()
@@ -157,10 +227,10 @@ class RecoveryTests(writer_fixture.RegistryFixture, unittest.TestCase):
                 ("legacy-open", "f" * 64, "offline-open", "persistent-01", "COMPLETED",
                  json.dumps(dict(termination=dict(generationId=self.generation)))))
         with self.registry.transaction(read_only=True) as connection:
-            self.registry.runtime._offline_start_guard(connection, self.row())
+            self.registry.runtime._start_guard(connection, self.row())
         result = self.invoke("offline-start", dict(self.token, timeoutSeconds=2,
             openOperationId="legacy-open", readOperationId="legacy-read", ready={}))
-        self.assertEqual("INVALID_INPUT", result["error"]["code"], result)
+        self.assertEqual("NOT_IMPLEMENTED", result["error"]["code"], result)
 
     def test_recover_rejects_unknown_runtime_and_preserves_data_operation(self):
         self.restart()

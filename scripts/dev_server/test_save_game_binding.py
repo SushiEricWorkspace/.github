@@ -203,10 +203,12 @@ class SaveGameBindingRegistryTests(unittest.TestCase):
         self.case.setUp(); self.addCleanup(self.case.doCleanups)
         self.runtime, self.base, self.f = self.case.runtime, self.case.base, self.case.f
 
-    def test_public_stop_and_start_use_original_transaction_and_keep_binding(self):
+    def test_public_stop_uses_original_transaction_and_releases_completed_binding(self):
         self.case.public_stop()
-        self.assertEqual(1, len(self.runtime.game_processes))
+        self.assertEqual({}, self.runtime.game_processes)
         self.assertEqual(1, len(self.f.adapter.created))
+        self.assertTrue(self.f.adapter.created[0].closed)
+        self.assertEqual('LEASED_STOPPED', self.f.state()['state'])
 
     def test_initial_binding_failure_preserves_sources_without_stop_effect(self):
         session = self.base.start()
@@ -246,6 +248,7 @@ class SaveGameBindingRegistryTests(unittest.TestCase):
 
     def final_change(self, *, direct=False):
         session = self.base.start()
+        process, snapshot = self.runtime.game_processes[session['run']]
         entered, release, reserved = threading.Event(), threading.Event(), threading.Event()
         original = self.runtime._stop
         def stop(*args):
@@ -284,7 +287,11 @@ class SaveGameBindingRegistryTests(unittest.TestCase):
         parent = self.case.query('SELECT * FROM runtime_operations WHERE id=?', (session['stop_operation'],))[0]
         self.assertNotEqual('COMPLETED', parent['status'])
         self.assertIn('managedSave', json.loads(parent['response']))
-        self.assertFalse(self.runtime.game_processes[session['run']][0].closed)
+        self.assertEqual((process, snapshot), self.runtime.game_processes[session['run']])
+        self.assertTrue(process.closed)
+        self.assertEqual(0, process.poll())
+        with self.assertRaises(RegistryError): self.f.start('blocked-after-binding-change')
+        self.assertEqual(before, self.case.query('SELECT * FROM reservations ORDER BY operation,reference'))
         sent = self.base.channel.send_frame.call_count
         with self.assertRaises(RegistryError): self.case.stop()
         self.assertEqual(sent, self.base.channel.send_frame.call_count)

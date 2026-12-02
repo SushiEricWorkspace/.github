@@ -196,9 +196,13 @@ class DatabaseProxy:
             if code == 0 and self.process.members() == []:
                 self.record['observedExit'] = {'exit': 0, 'children': []}
                 self._record()
-                self.pipe.close_after_exit()
-                self.process.close()
+                for cleanup in (self.pipe.close_after_exit, self.process.close):
+                    try:
+                        cleanup()
+                    except OSError:
+                        self.record['cleanupFailed'] = True
                 self.exited = True
+                self._record()
                 break
             require(code is None or code == 0, 'WRITER_PENDING', 'proxyが異常終了しました')
             if time.monotonic() >= deadline:

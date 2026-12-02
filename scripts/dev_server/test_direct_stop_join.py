@@ -12,18 +12,18 @@ from unittest.mock import patch
 
 from . import runtime_control
 from . import test_runtime_control as runtimes
-from . import test_game_exit_stop as games
+from . import test_managed_save_evidence as saves
 from .registry import RegistryError
 
 
 class DirectStopJoinTests(unittest.TestCase):
     def setUp(self):
-        self.case = games.StopTests()
-        self.case.setUp()
-        self.addCleanup(self.case.doCleanups)
-        self.source, self.base, self.f = self.case.source, self.case.base, self.case.f
-        self.runtime, self.managed = self.case.runtime, self.case.managed
-        self.instance = self.case.instance
+        self.source = saves.SaveEvidenceRegistryTests()
+        self.addCleanup(self.source.doCleanups)
+        self.source.setUp()
+        self.base, self.f = self.source.base, self.source.f
+        self.runtime, self.managed = self.source.runtime, self.source.managed
+        self.instance = self.source.instance
         self.clock = time.monotonic()
         self.parent_go, self.waiter_go = threading.Event(), threading.Event()
         self.addCleanup(self.parent_go.set)
@@ -31,19 +31,16 @@ class DirectStopJoinTests(unittest.TestCase):
         self.ready = threading.Event()
         self.local = threading.local()
         self.paused = [threading.Event(), threading.Event()]
-        self.release = self.enterContext(patch.object(self.runtime, '_release_game_handles', wraps=self.runtime._release_game_handles))
 
     def query(self, sql, args=()):
         return self.source.query(sql, args)
 
     def effects(self):
-        return (len(self.f.adapter.created), self.f.rcon_calls, self.base.channel.send_frame.call_count,
-                len(self.case.peer.adapter.processes), sum(p.effects for p in self.case.peer.pipes))
+        return (len(self.f.adapter.created), self.f.rcon_calls, self.base.channel.send_frame.call_count)
 
     def overlap(self, *, count=1, pending_change=None, completed_change=None,
                 timeout=False, read_timeout=False, parent_timeout=False, expired=False, late=False, unrelated=False, restart=False):
         session = self.base.start()
-        self.case.session = session
         native_stop = self.runtime._stop
         native_join = self.runtime._join_direct_stop
         transaction = self.f.registry.transaction
@@ -192,7 +189,6 @@ class DirectStopJoinTests(unittest.TestCase):
                     self.assertEqual(dict(self.result, replayed=True, dryRun=False), replay)
                     self.assertEqual(before_replay, (self.effects(), self.query('SELECT * FROM runtime_operations ORDER BY id'), self.query('SELECT * FROM reservations')))
                 self.assertEqual(0, self.f.rcon_calls)
-                self.release.assert_not_called()
                 return results
             finally:
                 self.parent_go.set(); self.waiter_go.set()
