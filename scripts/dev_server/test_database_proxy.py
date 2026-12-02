@@ -215,6 +215,20 @@ class DatabaseProxyTests(unittest.TestCase):
         self.assertTrue(self.process.closed)
         self.assertTrue(self.proxy.pipe.closed)
 
+    def test_ended_proxy_cleanup_failure_does_not_block_terminal_result(self):
+        self.start()
+        self.proxy.bound = True
+        close = frame('close')
+        self.response('CLOSED', close, historyEnded=True, pending=0, peerClosed=True)
+        self.proxy.begin(close, time.monotonic() + 1)
+        self.process.code = 0
+        with patch.object(self.proxy.pipe, 'close_after_exit', side_effect=OSError('cleanup報告失敗')) as cleanup:
+            self.assertTrue(self.proxy.finish_exit(time.monotonic() + 1)['proxyExited'])
+            self.assertTrue(self.proxy.finish_exit(time.monotonic() + 1)['proxyExited'])
+        cleanup.assert_called_once()
+        self.assertTrue(self.process.closed)
+        self.assertTrue(self.proxy.record['cleanupFailed'])
+
     def test_implicit_jvm_environment_is_rejected_before_child_creation(self):
         with patch.dict(os.environ, {'JDK_JAVA_OPTIONS': '-Dfixture=true'}):
             with self.assertRaises(RegistryError):

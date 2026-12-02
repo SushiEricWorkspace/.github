@@ -143,9 +143,8 @@ class PostgresqlBundleTests(unittest.TestCase):
         self.assertEqual(expected, source.read_bytes())
         self.assertIn(dict(kind="regular", path="adapter/PostgresAllocationSession.java", size=len(expected), sha256=digest(expected)),
                       manifest["files"])
-        from .offline_controller_bundle import offline_controller_command, offline_worker_command, offline_ready_command
         from .database_proxy_bundle import proxy_command
-        for command in (offline_controller_command, offline_worker_command, offline_ready_command, proxy_command):
+        for command in (proxy_command,):
             with self.subTest(command=command.__name__), self.assertRaisesRegex(ContractError, "PGで旧"):
                 command(bundle)
 
@@ -793,8 +792,7 @@ class PostgresqlBundleTests(unittest.TestCase):
 
     def test_rehashed_bundle_rejects_changed_source_or_old_helper(self):
         bundle = self.fixture.freeze()
-        from .offline_controller_bundle import DESCRIPTOR
-        target = bundle / DESCRIPTOR
+        target = bundle / "adapter/offline-controller.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"old helper")
         self.rehash(bundle)

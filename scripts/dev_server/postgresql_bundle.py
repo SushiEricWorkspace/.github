@@ -191,7 +191,7 @@ def verify_postgresql_bundle(root, manifest, lock):
                  "起動classpathが固定DataModel/Coreを参照していません")
     _require([source["record"] for source in lock["sources"]] == manifest["sources"],
              "source lockとruntimeの入力記録が一致しません")
-    from .offline_controller_bundle import DIRECTORY as offline, DESCRIPTOR as offline_descriptor
+    offline, offline_descriptor = "adapter/offline-controller", "adapter/offline-controller.json"
     from .database_proxy_bundle import DIRECTORY as proxy, DESCRIPTOR as proxy_descriptor
     paths = {_path_key(entry["path"]) for entry in manifest["files"]}
     _require(not any(path in (offline_descriptor, proxy_descriptor)

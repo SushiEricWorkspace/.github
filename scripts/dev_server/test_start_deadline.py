@@ -232,11 +232,7 @@ class StartDeadlineTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(10))
                 self.base.assert_code('INVALID_STATE', lambda: self.base.start('competing-start'))
-                self.base.assert_code('WRITER_PENDING', lambda: self.runtime._offline_open(self.base.token,
-                    operation_id='competing-offline', revision=0, ready=dict(
-                        worldUuid='00000000-0000-4000-8000-000000000001',
-                        runUuid='00000000-0000-4000-8000-000000000002', stateSha256='a' * 64, stateRevision=0),
-                    deadline=2.0))
+
                 with self.base.registry.transaction(read_only=True) as db:
                     self.assertEqual('PENDING', db.execute("SELECT status FROM runtime_operations WHERE id='start-01'").fetchone()[0])
                     self.assertIsNone(db.execute("SELECT 1 FROM runtime_operations WHERE id='competing-start'").fetchone())

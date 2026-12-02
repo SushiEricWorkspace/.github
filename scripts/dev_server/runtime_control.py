@@ -1,6 +1,5 @@
 """固定bundleの起動/停止。世代構築はGenerationControlで行う。"""
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
 import errno
 import json
 import os
@@ -79,12 +78,9 @@ class RuntimeControl:
         self.process_adapter = process_adapter
         self.processes = {}
         self.game_processes = {}
-        self.game_exits = {}
         self.managed = None
         self.postgresql = {}
         self._control = None
-        self._offline = None
-        self._offline_requests = {}
         self._control_lock = threading.Lock()
         self._lock_deadline = threading.local()
 
@@ -97,337 +93,15 @@ class RuntimeControl:
             recovery = row["state"] in {"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"} and connection.execute(
                 "SELECT 1 FROM runtime_operations WHERE instance=? AND command='offline-h-session' AND status!='COMPLETED'",
                 (instance,)).fetchone() is not None
-            require(recovery or row["state"] in {"FREE", "READY", "LEASED_STOPPED"} and not row["pending"]
+            stopped = row["state"] in {"FREE", "READY", "LEASED_STOPPED"} or (
+                row["state"] == "RECOVERY_REQUIRED" and row["generation_bound"] and row["generation"] is not None)
+            require(recovery or stopped and not row["pending"]
                     and not row["writers"] and not row["children"], "PROFILE_REQUIRED", "稼働中のPG設定を登録できません")
         require(instance not in self.postgresql,
                 "PROFILE_REQUIRED", "PG設定を稼働中又は重複登録できません")
         self.postgresql[instance] = PostgresqlRuntime(self.registry, backend, game_profile, capacity_approval=capacity_approval,
                                                      prepare_timeout_seconds=prepare_timeout_seconds)
 
-    def _offline_open(self, token, *, operation_id, revision, ready, deadline):
-        """P内部専用。停止証拠と同instance予約へ束縛してCを一度だけ生成する。"""
-        from .offline_control import _OfflineOpen
-        with self._control_lock:
-            if self._offline is None:
-                self._offline = _OfflineOpen(self)
-        return self._offline.open(token, operation_id=operation_id, revision=revision, ready=ready, deadline=deadline)
-
-    def _release_game_handles(self, token, *, operation_id, stop_operation_id, deadline):
-        """P内部専用。確定stopの元M/観測Cを一度だけ解放し、失敗時は進捗と予約を保持する。
-
-        公共/直接stopは確定後に同deadlineで呼ぶ。部分失敗の進捗と予約を保持する。
-        """
-        from .offline_control import _OfflineOpen
-        with self._control_lock:
-            if self._offline is None:
-                self._offline = _OfflineOpen(self)
-        return self._offline.release_game_handles(token, operation_id=operation_id,
-                                                 stop_operation_id=stop_operation_id, deadline=deadline)
-
-    def _offline_close_owner(self, token, *, operation_id, deadline):
-        """最新IdleのC本人close応答を元予約へ記録する。実終了の確定は呼出元が続ける。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.close_owner(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_observe_owner_exit(self, token, *, operation_id, deadline):
-        """同close操作の元C/全child正常終了だけを記録し、予約と資源を保持する。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.observe_owner_exit(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_release_owner_handles(self, token, *, operation_id, deadline):
-        """同closeの確定終了証拠から元Cだけを正常解放し、予約と原文は保持する。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.release_owner_handles(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_release_worker_handles(self, token, *, operation_id, deadline):
-        """同closeのC解放正本から履歴を含む全Wを解放し、元予約は保持する。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.release_worker_handles(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_observe_worker_release_failure(self, token, *, operation_id, open_operation_id, release_operation_id, deadline):
-        """最初Wのhandle解放不明を同じPの元証拠で照合記録する。元終端/再解放は行わない。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元W解放の保持Pが必要です')
-        return self._offline.observe_worker_release_failure(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, release_operation_id=release_operation_id, deadline=deadline)
-
-    def _offline_record_writer_closed(self, token, *, operation_id, deadline):
-        """元C/全Wの解放正本からoffline writer CLOSEDを記録し、元予約は保持する。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.record_writer_closed(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_finish_close(self, token, *, operation_id, deadline):
-        """CLOSED正本から元予約を終端する。旧run承認によるstartの許可は返さない。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.finish_close(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_check_closed_ready(self, token, *, open_operation_id, ready, deadline):
-        """独立明示Readyと元CLOSED/終端の一致だけを返す。start許可には使わない。"""
-        require(self._offline is not None, "PROOF_REQUIRED", "保持したoffline終端証拠が必要です")
-        return self._offline.check_closed_ready(token, open_operation_id=open_operation_id,
-                                                ready=ready, deadline=deadline)
-
-    def _offline_recover_close(self, token, *, operation_id, open_operation_id, close_operation_id,
-                              termination_sha256, deadline):
-        """元close完成packetと終端正本を照合する。P再起動・未確定資源の再採用は拒否する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_close(token, operation_id=operation_id, open_operation_id=open_operation_id,
-            close_operation_id=close_operation_id, termination_sha256=termination_sha256, deadline=deadline)
-
-    def _offline_recover_pending_close(self, token, *, operation_id, open_operation_id, close_operation_id,
-                                      termination_sha256, deadline):
-        """同じPの元終端意図・全解放証拠から、未commitのclose終端を新しい照合操作で確定する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_pending_close(token, operation_id=operation_id, open_operation_id=open_operation_id,
-            close_operation_id=close_operation_id, termination_sha256=termination_sha256, deadline=deadline)
-
-    def _offline_recover_recorded_close(self, token, *, operation_id, open_operation_id, close_operation_id,
-                                       termination_sha256, deadline):
-        """Pが保持する実write完了と元準備packetを照合し、第56の原子的終端へ接続する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_recorded_close(token, operation_id=operation_id, open_operation_id=open_operation_id,
-            close_operation_id=close_operation_id, termination_sha256=termination_sha256, deadline=deadline)
-
-    def _offline_recover_synchronized_close(self, token, *, operation_id, open_operation_id, close_operation_id,
-                                           termination_sha256, deadline):
-        """元file close済みの局所記録を明示同期し、元write成功とは別証拠で終端する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_synchronized_close(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, close_operation_id=close_operation_id,
-            termination_sha256=termination_sha256, deadline=deadline)
-
-    def _offline_observe_worker_close_completion(self, token, *, operation_id, open_operation_id,
-                                                release_operation_id, deadline):
-        """最初Wの元process close正常完了を観測記録する。元UNKNOWN・予約・資源は保全する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.observe_worker_release_failure(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, release_operation_id=release_operation_id,
-            deadline=deadline, _completion=True)
-
-    def _offline_recover_worker_pipe(self, token, *, operation_id, open_operation_id,
-                                     release_operation_id, observation_operation_id, deadline):
-        """元process closeの完了観測から最初Wの未開始pipeだけを一度解放する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_worker_pipe(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, release_operation_id=release_operation_id,
-            observation_operation_id=observation_operation_id, deadline=deadline)
-
-    def _offline_observe_worker_released(self, token, *, operation_id, open_operation_id,
-                                         pipe_operation_id, deadline):
-        """最初Wの元process close観測と独立pipe完了を、元意図を変更せず合成記録する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.observe_worker_released(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, pipe_operation_id=pipe_operation_id, deadline=deadline)
-
-    def _offline_recover_next_worker_close(self, token, *, operation_id, open_operation_id, pipe_operation_id,
-                                           observation_operation_id, worker_operation_id, deadline):
-        """最初Wの合成正本から、次Wの未開始process closeだけを明示的に一度実行する。"""
-        require(self._offline is not None, 'RECOVERY_REQUIRED', '元offline保持枠が必要です')
-        return self._offline.recover_next_worker_close(token, operation_id=operation_id,
-            open_operation_id=open_operation_id, pipe_operation_id=pipe_operation_id,
-            observation_operation_id=observation_operation_id, worker_operation_id=worker_operation_id,
-            deadline=deadline)
-
-    def _offline_read_ready_original(self, token, *, open_operation_id, ready, deadline):
-        """現在Ready原文と元CLOSED/終端の一致を返す。chain検証とstart受付は後続で行う。"""
-        require(self._offline is not None, "PROOF_REQUIRED", "保持したoffline終端証拠が必要です")
-        return self._offline.read_ready_original(token, open_operation_id=open_operation_id,
-                                                 ready=ready, deadline=deadline)
-
-    def _offline_verify_ready(self, token, *, operation_id, open_operation_id, ready, deadline):
-        """元終端・現在原文と単発公式読取を照合する内部入口。start許可は返さない。"""
-        require(self._offline is not None, "PROOF_REQUIRED", "保持したoffline終端証拠が必要です")
-        return self._offline.verify_ready(token, operation_id=operation_id,
-                                          open_operation_id=open_operation_id, ready=ready, deadline=deadline)
-
-    def _offline_reserve_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """新start/全portsの予約結果と固定照合callbackを組で返す。OS生成やRUNNING確定は行わない。"""
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        return self._offline.reserve_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-            open_operation_id=open_operation_id, ready=ready, deadline=deadline)
-
-    def _offline_record_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """固定Readyで新start/portsを予約し、同じrunの閉門正本と確定callbackを返す。Mは生成しない。"""
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline)
-
-    def _offline_prepare_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """同じ予約でCLOSED/1まで準備し結果と(session, 固定callback)を返す。M生成は後続。"""
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline, prepare=True)
-
-    def _offline_create_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """同じ準備済みsessionでMを一度生成し、結果と(session, process, 固定callback)を返す。
-
-        GRANTやRUNNING確定は行わず、不明時も元資源・予約を保持する。
-        """
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline, prepare=True, create=True)
-
-    def _offline_prepare_handshake(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """独立Readyから同じMのCLOSED/1受入まで進め、結果と固定引継ぎ組を返す。
-
-        組は(session, process, startup_session, callback)。callbackは元保存run原文を返す。
-        deadlineは入口のmonotonic期限。例外時も元資源・start/ports予約・原文を保持する。
-        """
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                prepare=True, create=True, startup=True)
-
-    def _offline_accept_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """同じMとstartup枠でacceptし、結果と(session, process, startup, 固定callback)を返す。
-
-        deadlineは入口のmonotonic期限。不明時は元資源・原文・start/ports予約を保持する。
-        """
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                prepare=True, create=True, startup=True, connect=True)
-
-    def _offline_grant_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """元認証済み接続でHELLO/GRANTを交換し、結果と同じ資源・固定callbackを返す。
-
-        BOUND/ACKやRUNNING確定は行わない。GRANT後の不明も原文・予約・本人pinを保全する。
-        """
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                prepare=True, create=True, startup=True, connect=True, grant=True)
-
-    def _offline_acknowledge_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """元GRANTからBOUND/ACKを交換し、結果と(session, process, startup, 固定callback)を返す。
-
-        入口のmonotonic期限と元証拠を継承する。不明時も元接続・原文・start/ports予約を保持する。
-        """
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                prepare=True, create=True, startup=True, connect=True, grant=True, acknowledge=True)
-
-    def _offline_record_start_proof(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline):
-        """元ACKから同一期限でSTARTED proofを待ち、run正本と同じ組・固定callbackを返す。"""
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        with self.registry.resource_use(), self._lock_wait(deadline):
-            return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                prepare=True, create=True, startup=True, connect=True, grant=True, acknowledge=True, record_proof=True)
-
-    def _offline_start_input(self, payload, operation_id, dry_run):
-        """公開受付で入力を固定し、GC照合前から使う単一期限とcanonicalを返す。"""
-        started = time.monotonic()
-        require(not (type(payload) is dict and payload.get("instanceId") in self.postgresql),
-                "INVALID_INPUT", "PGは旧Ready packetではなく通常startで照合してください")
-        try:
-            payload = deepcopy(payload)
-            fields(payload, TOKEN | {'timeoutSeconds', 'openOperationId', 'readOperationId', 'ready'})
-            ttl(payload['timeoutSeconds'])
-            deadline = started + payload['timeoutSeconds']
-            require(type(dry_run) is bool and not dry_run, 'INVALID_INPUT', 'offline-startはdry-runを受け付けません')
-            for value, name in ((operation_id, 'operationId'), (payload['instanceId'], 'instanceId'),
-                                (payload['openOperationId'], 'openOperationId'), (payload['readOperationId'], 'readOperationId')):
-                identifier(value, name)
-            require(len({operation_id, payload['openOperationId'], payload['readOperationId']}) == 3,
-                    'OPERATION_CONFLICT', 'start・公式読取・元openは別IDが必要です')
-            require(type(payload['epoch']) is int and type(payload['leaseId']) is str
-                    and type(payload['expectedGeneration']) is str, 'INVALID_INPUT', 'tokenの型が不正です')
-            from .offline_control import _check_ready
-            _check_ready(payload['ready'])
-            encoded = canonical(dict(operationId=operation_id, dryRun=dry_run, payload=payload))
-        except (ValueError, TypeError):
-            raise RegistryError('INVALID_INPUT', 'offline-startの入力形式が不正です') from None
-        require(time.monotonic() < deadline, 'START_TIMEOUT', '公開入力の固定中に起動期限を超過しました')
-        return payload, deadline, encoded
-
-    @contextmanager
-    def _offline_start(self, admission, *, operation_id, dry_run):
-        """公開offline-startを同じ完成packetへ接続する。再提示・自動再送は行わない。"""
-        payload, deadline, encoded = admission
-        key = payload['instanceId'], operation_id
-        complete = False
-        with self._control_lock:
-            require(key not in self._offline_requests, 'OPERATION_CONFLICT', '元公開起動要求を保全し再実行しません')
-            held = dict(input=admission, deadline=deadline, returned=False)
-            self._offline_requests[key] = held
-        packet = None
-
-        def memory():
-            require(self._offline_requests.get(key) is held and held.get('input') is admission
-                    and held.get('deadline') == deadline and held.get('returned') is complete
-                    and held.get('packet') is packet
-                    and canonical(dict(operationId=operation_id, dryRun=dry_run, payload=payload)) == encoded,
-                    'PROOF_MISMATCH', '公開起動要求の固定入力が変更されました')
-            require(time.monotonic() < deadline, 'START_TIMEOUT', '公開起動要求の期限を超過しました')
-
-        memory()
-        release = threading.Event()
-        try:
-            result, finished = self._offline_finish_start({key: payload[key] for key in TOKEN},
-                operation_id=operation_id, read_operation_id=payload['readOperationId'],
-                open_operation_id=payload['openOperationId'], ready=payload['ready'], deadline=deadline,
-                release=release)
-            memory()
-            packet = result, finished
-            held['packet'] = packet
-            memory()
-            finished[3](result=result)
-            memory()
-            yield result
-            finished[3](memory_only=True, result=result)
-            memory()
-            held['returned'] = complete = True
-        finally:
-            release.set()
-
-    def _offline_finish_start(self, token, *, operation_id, read_operation_id, open_operation_id, ready, deadline, release=None):
-        """同じACK/proof完成証拠からOPEN/RUNNINGとstart終端を原子的に確定する。"""
-        require(self._offline is not None, 'PROOF_REQUIRED', '元offline終端の保持が必要です')
-        owned = release is None
-        if owned:
-            release = threading.Event()
-        try:
-            with self.registry.resource_use(), self._lock_wait(deadline):
-                return self._offline.record_start(token, operation_id=operation_id, read_operation_id=read_operation_id,
-                    open_operation_id=open_operation_id, ready=ready, deadline=deadline,
-                    prepare=True, create=True, startup=True, connect=True, grant=True, acknowledge=True,
-                    record_proof=True, finish=True, finish_release=release)
-        finally:
-            if owned:
-                release.set()
-
-    def _offline_complete(self, token, *, operation_id, deadline):
-        """元W/全child終了の正本証拠からC本人確定を記録する。writer終了とは別。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.complete(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_observe_worker_exit(self, token, *, operation_id, deadline):
-        """保持W/全childの正常終了だけを記録する。候補実体確定・writer終了は後続。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.observe_worker_exit(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_admit(self, token, *, operation_id, deadline):
-        """記録済みAssignedから候補packetまで。編集完了やwriter終了は未確定。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.admit(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_assign(self, token, *, operation_id, deadline):
-        """正本記録済みWを保持C本人へAssigned登録する。候補接続は_offline_admit、完了は後続。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.assign(token, operation_id=operation_id, deadline=deadline)
-
-    def _offline_prepare(self, token, *, operation_id, request, deadline):
-        """保持Cの正本予約から単発WをPREPAREDまで進める。編集・終了は未確定。"""
-        require(self._offline is not None, "WRITER_PENDING", "保持したoffline取得が必要です")
-        return self._offline.prepare(token, operation_id=operation_id, request=request, deadline=deadline)
 
     def _managed_startup(self, token, *, transport, **inputs):
         """独立P入力のprivate受付。通常start/実承認供給元には未接続。"""
@@ -626,17 +300,11 @@ class RuntimeControl:
             require(value is not None, "PROOF_REQUIRED", "起動記録がありません")
             return (json.loads(value[0]), value[0]) if with_record else json.loads(value[0])
 
-    def _offline_start_guard(self, connection, row):
+    def _start_guard(self, connection, row):
         if row["id"] in self.postgresql:
             require(not connection.execute("SELECT 1 FROM runtime_operations WHERE instance=? AND status!='COMPLETED'",
                                            (row["id"],)).fetchone(),
                     "RECOVERY_REQUIRED", "未照合のPG runtime操作があります")
-            return
-        operations = connection.execute("SELECT response FROM runtime_operations WHERE instance=? AND command='offline-open' AND status='COMPLETED'",
-                                        (row['id'],)).fetchall()
-        require(not any(json.loads(operation['response']).get('termination', {}).get('generationId') == row['generation']
-                        for operation in operations),
-                'CONTROL_BLOCKED', 'offline終端後は独立したReady+CLOSEDのstart照合が必要です')
 
     def execute(self, command, payload, *, operation_id, dry_run=False):
         identifier(operation_id, "operationId")
@@ -675,8 +343,6 @@ class RuntimeControl:
                     self.registry._token(current, payload, allow_expired=command == "stop")
                     self._binding(current, row)
                     require(current["state"] == row["state"] and not current["pending"], "STALE_OPERATION", "再提示中にrunが変更されました")
-                if command == "stop" and not dry_run:
-                    self._stop_handle_release(payload, response, deadline, replay=True)
                 if command == "start":
                     require(time.monotonic() < deadline, "START_TIMEOUT", "起動結果の再提示前に期限を超過しました")
                 return dict(response, replayed=True, dryRun=dry_run)
@@ -686,7 +352,7 @@ class RuntimeControl:
                     "INVALID_STATE", "このleaseへ完成generationが結び付いていません")
             if command == "start":
                 with self._transaction(row["id"], read_only=True) as connection:
-                    self._offline_start_guard(connection, row)
+                    self._start_guard(connection, row)
             generation = self._active(row)
             if command == "start":
                 require(row["state"] in ("READY", "LEASED_STOPPED") and not row["writers"] and not row["children"],
@@ -733,7 +399,7 @@ class RuntimeControl:
                 require((current["state"] == row["state"] or joining_current) and (not current["pending"] or joining_current),
                         "BUSY", "枠の状態が変更されました")
                 if command == "start":
-                    self._offline_start_guard(connection, current)
+                    self._start_guard(connection, current)
                 pending_writers = connection.execute("SELECT id FROM writer_sessions WHERE instance=? AND pending!=0", (row["id"],)).fetchall()
                 calls = connection.execute("SELECT w.session FROM reservations r LEFT JOIN writer_operations w ON w.id=r.operation WHERE r.instance=? AND r.reference LIKE 'writer-call:%'", (row["id"],)).fetchall()
                 drainable = self.managed is not None and command == "stop" and all(
@@ -796,9 +462,6 @@ class RuntimeControl:
                             evidence, pending = self.managed.save_evidence(connection, row["id"], session, deadline)
                             require(evidence == result["managedSave"] == pending.get("managedSave"),
                                     "STALE_OPERATION", "確定前に元保存原文の記録が変更されました")
-                            if "game_exit" in session:
-                                require(self.managed.game_exit_evidence(row["id"], session, deadline) == result.get("gameExit"),
-                                        "STALE_OPERATION", "確定前にgame退出証拠が変更されました")
                             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop結果の最終照合後に期限を超過しました")
                         connection.execute("UPDATE instances SET state='LEASED_STOPPED',pending=0,runtime_proof=? WHERE id=?",
                                            (json.dumps(result), row["id"]))
@@ -819,7 +482,6 @@ class RuntimeControl:
                     finally:
                         self.managed.release(row["id"], result["runId"])
                 if command == "stop" and "managedSave" in result:
-                    self._stop_handle_release(payload, result, deadline)
                     require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop返却前に期限を超過しました")
                 return result
             except BaseException as error:
@@ -1111,31 +773,6 @@ class RuntimeControl:
                     "PROCESS_MISMATCH", "元Mの生成handleまたはsnapshotが変更されました")
             return process, snapshot
 
-    def _remember_game_exit(self, instance, session):
-        """active slotを外す前に、元run/stopのCと固定原文を終端保持へ移す。"""
-        key = (session["run"], session["stop_operation"])
-        originals = {"descriptor": session["raw"],
-                     "startup_request": self.managed.startup.sessions[instance]["request"],
-                     "stop_request": session["stop_request"], "save_request": session["save_request"],
-                     "completion_response": session["completion_response"]}
-        if "game_exit_input" in session:
-            originals["game_exit_input"] = session["game_exit_input"]["raw"]
-        binding = canonical({"instanceId": instance, "runId": key[0], "stopOperationId": key[1],
-                             "stopFingerprint": session["stop_fingerprint"], "controlOperationId": session["control_operation"]})
-        with self._control_lock:
-            require(key not in self.game_exits, "STALE_OPERATION", "元game退出の終端資源を差し替えません")
-            self.game_exits[key] = (session["game_exit"], originals, binding)
-
-    def _game_exit(self, run_id, stop_operation):
-        """Pが保持した元Cのslotと、原文/bindingのcopyを返す。再観測/再attach/解放はしない。"""
-        with self._control_lock:
-            held = self.game_exits.get((run_id, stop_operation))
-            require(held is not None, "PROCESS_UNVERIFIED", "元run/stopの観測Cを保持していません")
-            slot, originals, raw = held
-            binding = json.loads(raw)
-            require(binding["runId"] == run_id and binding["stopOperationId"] == stop_operation,
-                    "PROCESS_MISMATCH", "終端資源の元run/stopが一致しません")
-            return slot, dict(originals), binding
 
     def _wait_exit(self, run, process, timeout, *, expected, verify=None):
         with self._control_lock:
@@ -1159,48 +796,18 @@ class RuntimeControl:
             require(self._game_process(run)[0] is process, "PROCESS_MISMATCH", "終了観測中に元Mの保持資源が変更されました")
         run["jvmAndChildrenExited"] = True
         run["exitedAt"] = self.registry.clock()
+        try:
+            process.close()
+        except OSError:
+            run["cleanupFailed"] = True
         expected = self._record(run, expected=expected)
         transaction = (self.registry.transaction() if run.get("kind") == "gametest"
                        else self._transaction(run["instanceId"]))
         with transaction as connection:
             connection.execute("DELETE FROM endpoint_reservations WHERE run=?", (run["runId"],))
-        if not retained:
-            process.close()
         self.processes.pop(run["runId"], None)
         return expected
 
-    def _stop_handle_release(self, token, result, deadline, *, replay=False):
-        """公共/直接stopの成功応答を同stopの解放正本へ結束する。再提示は結果照合だけを行う。"""
-        operation_id = result.get("gameHandleReleaseOperationId")
-        if operation_id is None:
-            return
-        token = {key: token[key] for key in TOKEN}
-        require(time.monotonic() < deadline, "STOP_TIMEOUT", "stopのhandle解放前に期限を超過しました")
-        if not replay:
-            self._release_game_handles(token, operation_id=operation_id,
-                                       stop_operation_id=result["stopOperationId"], deadline=deadline)
-        with self._transaction(token["instanceId"], read_only=True) as connection:
-            row = self.registry._instance(connection, token["instanceId"])
-            self.registry._token(row, token, allow_expired=True)
-            require(row["run_id"] == result["runId"] and row["state"] == "LEASED_STOPPED" and not row["pending"]
-                    and json.loads(row["runtime_proof"]) == result,
-                    "RECOVERY_REQUIRED", "元stopとhandle解放の確定結果が必要です")
-            slot, _, binding = self._game_exit(result["runId"], result["stopOperationId"])
-            progress = slot.get("handle_release", {})
-            operation = connection.execute("SELECT * FROM runtime_operations WHERE id=?", (operation_id,)).fetchone()
-            require(binding["instanceId"] == row["id"] and progress.get("operationId") == operation_id
-                    and progress.get("m") == progress.get("c") == "RELEASED"
-                    and operation is not None and operation["instance"] == row["id"]
-                    and operation["command"] == "game-handle-release" and operation["status"] == "COMPLETED"
-                    and operation["fingerprint"] == progress.get("fingerprint"),
-                    "RECOVERY_REQUIRED", "元handle解放の結果が未確定です")
-            released = json.loads(operation["response"])
-            require(released["instanceId"] == row["id"] and released["runId"] == result["runId"]
-                    and released["stopOperationId"] == result["stopOperationId"] and released["handlesReleased"] is True
-                    and released["binding"]["stopProofSha256"] == digest(canonical(result)),
-                    "STALE_OPERATION", "元stopとhandle解放結果が一致しません")
-            require(time.monotonic() < deadline, "STOP_TIMEOUT", "handle解放結果の照合後に期限を超過しました")
-        require(time.monotonic() < deadline, "STOP_TIMEOUT", "handle解放結果の返却前に期限を超過しました")
 
     def _stop(self, row, payload, generation, deadline=None):
         run, expected = self._load_run(row, with_record=True)
@@ -1212,8 +819,6 @@ class RuntimeControl:
             if deadline is None:
                 deadline = time.monotonic() + payload["timeoutSeconds"]
             deadline = min(deadline, session.get("stop_deadline", deadline))
-            if "game_exit_input" in session:
-                deadline = min(deadline, session["game_exit_input"]["deadline"])
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop待機前に期限を超過しました")
             self.managed.drain(row["id"], session, deadline)
             deadline = min(deadline, session.get("stop_deadline", deadline))
@@ -1225,12 +830,6 @@ class RuntimeControl:
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop保存待機中に期限を超過しました")
             require(completed, "CONTROL_UNKNOWN", "MのRequested/COMPLETION/closeが未完了です")
             require(session["error"] is None, "CONTROL_UNKNOWN", "元停止制御が不明です")
-            if "game_exit_input" in session:
-                self.managed.observe_selected_game_exit(row["id"], session, deadline)
-                deadline = min(deadline, session["stop_deadline"])
-            if "game_exit" in session:
-                self.managed.game_exit_inputs(row["id"], session, session["game_exit"]["candidate"], deadline)
-                self.managed.game_exit_evidence(row["id"], session, deadline)
             remaining = max(0.001, deadline - time.monotonic())
         else:
             expected = self._rcon_stop(run, generation, process, payload["timeoutSeconds"], expected=expected)
@@ -1256,10 +855,6 @@ class RuntimeControl:
         if self.managed is not None and "control_operation" in session:
             result.update(stopOperationId=session["stop_operation"], controlOperationId=session["control_operation"],
                           managedSave=dict(session["save_evidence"]))
-            if "game_exit" in session:
-                self.managed.game_exit_inputs(row["id"], session, session["game_exit"]["candidate"], deadline)
-                result["gameExit"] = self.managed.game_exit_evidence(row["id"], session, deadline)
-                result["gameHandleReleaseOperationId"] = "game-release-" + uuid.uuid4().hex
         write_json(Path(run["proofPath"]).parent / "runtime-stop.json", result)
         return result
 
@@ -1292,9 +887,6 @@ class RuntimeControl:
                 evidence, pending = self.managed.save_evidence(connection, instance, session, deadline)
                 require(evidence == result["managedSave"] == pending.get("managedSave"),
                         "STALE_OPERATION", "直接stopの保存原文記録が変更されました")
-                if "game_exit" in session:
-                    require(self.managed.game_exit_evidence(instance, session, deadline) == result.get("gameExit"),
-                            "STALE_OPERATION", "直接stopのgame退出証拠が変更されました")
                 require(time.monotonic() < deadline, "STOP_TIMEOUT", "直接stopの最終照合後に期限を超過しました")
             waiters = connection.execute("""SELECT r.*,o.instance AS operation_instance,o.command,o.status,o.response
                 FROM reservations r LEFT JOIN runtime_operations o ON o.id=r.operation
@@ -1322,7 +914,6 @@ class RuntimeControl:
         finally:
             self.managed.release(instance, session["run"])
         if "managedSave" in result:
-            self._stop_handle_release(session["token"], result, deadline)
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "直接stop返却前に期限を超過しました")
 
     def _join_direct_stop(self, row, payload, operation_id, fingerprint, session, deadline=None):
@@ -1350,7 +941,7 @@ class RuntimeControl:
                 if completed:
                     result = json.loads(saved["response"])
                     require(current["state"] == "LEASED_STOPPED"
-                            and (not current["pending"] or result.get("gameHandleReleaseOperationId") is not None)
+                            and not current["pending"]
                             and result.get("runId") == session["run"] and result.get("stopOperationId") == parent
                             and current["runtime_proof"] is not None and json.loads(current["runtime_proof"]) == result,
                             "CONTROL_UNKNOWN", "元停止の確定証拠が一致しません")
@@ -1383,19 +974,7 @@ class RuntimeControl:
                                 and waiter["response"] == saved["response"]
                                 and not connection.execute("SELECT 1 FROM reservations WHERE operation=?", (operation_id,)).fetchone(),
                                 "STALE_OPERATION", "元stopと合流の確定結果が一致しません")
-                        release_id = result.get("gameHandleReleaseOperationId")
-                        if release_id is not None:
-                            released = connection.execute("SELECT * FROM runtime_operations WHERE id=?", (release_id,)).fetchone()
-                            require(released is None or (released["instance"] == row["id"]
-                                    and released["command"] == "game-handle-release" and released["status"] in {"PENDING", "COMPLETED"}),
-                                    "CONTROL_UNKNOWN", "元stopのhandle解放操作が一致しません")
-                            if released is None or released["status"] == "PENDING":
-                                require(session["error"] is None, "RECOVERY_REQUIRED", "元stopのhandle解放が不明です")
-                                result = None
-                            else:
-                                require(not current["pending"], "CONTROL_UNKNOWN", "handle解放結果が未確定です")
-                        else:
-                            require(not current["pending"], "CONTROL_UNKNOWN", "元停止が未確定です")
+                        require(not current["pending"], "CONTROL_UNKNOWN", "元停止が未確定です")
                         require(time.monotonic() < deadline, "STOP_TIMEOUT", "合流結果の最終照合後に期限を超過しました")
                     else:
                         require(saved["status"] == "PENDING" and current["state"] == "STOPPING" and current["pending"]
@@ -1405,7 +984,6 @@ class RuntimeControl:
                 if result is not None:
                     break
                 time.sleep(0.01)
-        self._stop_handle_release(payload, result, deadline, replay=True)
         require(time.monotonic() < deadline, "STOP_TIMEOUT", "合流返却前に期限を超過しました")
         return result
 

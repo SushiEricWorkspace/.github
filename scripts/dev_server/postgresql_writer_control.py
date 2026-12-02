@@ -479,6 +479,7 @@ class PostgresqlWriterControl:
             _, _, settings, _ = self._pg(meta)
             current = Path(settings["binding"]["worldRoot"]) / "sushieric/run-state-v2/current.json"
             before = digest(regular_bytes(current))
+            pg.backend.verify_placement(pg.capacity_approval["placements"], deadline=deadline)
             self._connect(meta, True, deadline)
             child = self._child(meta, deadline, lookup=True)
             self._pg(meta, advancing=True)
