@@ -402,6 +402,93 @@ class ReleaseTests(RegistryFixture, unittest.TestCase):
             self.rejected("PROOF_REQUIRED")
 
 
+    def gc_generation(self, journal):
+        request = json.loads((journal / "request.json").read_bytes())
+        generation = self.root / "instances" / self.token["instanceId"] / "generations" / request["target"]["generation"]
+        return generation, "generation:" + self.token["instanceId"] + "/" + generation.name
+
+    def gc_unrelated_generation(self, source):
+        from .build_inputs import digest
+        from . import storage
+        from .local_ipc import make_private
+        record = json.loads((source / "generation.json").read_bytes())
+        record.update(generationId=str(uuid.uuid4()), operationId="unrelated-prepare",
+                      allocationOperationId=str(uuid.uuid4()))
+        target = source.parent / record["generationId"]
+        target.mkdir()
+        make_private(target,directory=True)
+        storage.write(target / "generation.json",canonical(record))
+        journal = self.root / "manager/operations/generation-unrelated-prepare"
+        journal.mkdir()
+        make_private(journal,directory=True)
+        result = dict(instanceId=self.token["instanceId"],generation=record["generationId"],prepared=True)
+        storage.write(journal / "prepared.json",canonical(dict(recordHash=digest(canonical(record)))))
+        storage.write(journal / "committed.json",canonical(result))
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",("unrelated-prepare","f"*64,"prepare",
+                self.token["instanceId"],"COMPLETED",canonical(result).decode()))
+        return target, "generation:" + self.token["instanceId"] + "/" + target.name
+
+    def test_gc_then_release_preserves_retained_database_completion_evidence(self):
+        self.ready()
+        retained, reference = self.gc_generation(self.retained_database())
+        unrelated, removable = self.gc_unrelated_generation(retained)
+        before = self.pg.settings(self.row(), self.destination)
+        with self.registry.transaction(read_only=True) as c:
+            reservations = [tuple(r) for r in c.execute("SELECT * FROM reservations ORDER BY operation,reference")]
+        plan = self.registry.execute("gc",dict(action="plan"),operation_id="retained-gc-plan")
+        candidates = [r["reference"] for r in plan["candidates"]]
+        self.assertIn(removable,candidates)
+        self.registry.execute("gc",dict(action="apply",planId="retained-gc-plan",references=candidates,
+                              approvedBy=self.registry.inventory["operator"]),operation_id="retained-gc-apply")
+        self.assertFalse(unrelated.exists())
+        self.release_ok()
+        self.assertTrue(retained.is_dir())
+        self.assertNotIn(reference,candidates)
+        self.assertEqual(before,self.pg.settings(self.row(),self.destination))
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual(reservations,[tuple(r) for r in c.execute("SELECT * FROM reservations ORDER BY operation,reference")])
+
+    def test_new_database_reservation_invalidates_previously_unprotected_gc_plan(self):
+        self.ready()
+        journal = self.retained_database()
+        generation, reference = self.gc_generation(journal)
+        operation = json.loads((journal / "request.json").read_bytes())["operationId"]
+        with self.registry.transaction() as c:
+            held = tuple(c.execute("SELECT * FROM reservations WHERE operation=?",(operation,)).fetchone())
+            c.execute("DELETE FROM reservations WHERE operation=?",(operation,))
+        plan = self.registry.execute("gc",dict(action="plan"),operation_id="old-gc-plan")
+        self.assertIn(reference,[r["reference"] for r in plan["candidates"]])
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",held)
+        from .registry import RegistryError
+        with self.assertRaises(RegistryError) as caught:
+            self.registry.execute("gc",dict(action="apply",planId="old-gc-plan",references=[reference],
+                                  approvedBy=self.registry.inventory["operator"]),operation_id="stale-gc-apply")
+        self.assertEqual("GC_CHANGED",caught.exception.code)
+        self.assertTrue(generation.exists())
+        self.release_ok()
+
+    def test_database_generation_gc_protection_does_not_require_current_profile(self):
+        self.ready()
+        generation, reference = self.gc_generation(self.retained_database())
+        self.registry.runtime.postgresql.clear()
+        plan = self.registry.execute("gc",dict(action="plan"),operation_id="profile-free-plan")
+        self.assertNotIn(reference,[r["reference"] for r in plan["candidates"]])
+        self.assertTrue(generation.exists())
+
+    def test_other_instance_database_reservation_does_not_protect_generation(self):
+        self.ready()
+        journal = self.retained_database()
+        generation, reference = self.gc_generation(journal)
+        operation = json.loads((journal / "request.json").read_bytes())["operationId"]
+        with self.registry.transaction() as c:
+            c.execute("UPDATE reservations SET instance='persistent-02' WHERE operation=?",(operation,))
+        plan = self.registry.execute("gc",dict(action="plan"),operation_id="other-instance-plan")
+        self.assertIn(reference,[r["reference"] for r in plan["candidates"]])
+        self.assertTrue(generation.exists())
+
+
 class WriterReleaseTests(RegistryFixture, unittest.TestCase):
     setUp = writer_fixture.WriterTests.setUp
     prepare = writer_fixture.WriterTests.prepare

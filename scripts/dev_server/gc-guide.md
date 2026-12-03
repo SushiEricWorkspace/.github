@@ -75,3 +75,17 @@ JVMは起動せず、実Minecraftのsnapshot復元試験には数えません。
 ```bash
 python3.12 -B scripts/dev_server/verify_gc.py --root /absolute/disposable/gc-test --bundle /absolute/fixed-artifact
 ```
+
+
+## PG永久予約と完成証拠
+
+pg-database予約のinstanceとoperationがgeneration.jsonのinstance配置・
+allocationOperationIdに対応する場合、その世代treeを保護する。
+返却が参照する完成証拠の寿命を、DB再割当防止予約と一致させるためである。
+通常の世代保護と同様にartifactも保護し、planとapplyの再照合の両方へ適用する。
+PG承認profileの登録有無には依存せず、旧DBへのSQLや予約削除は行わない。
+
+永久予約の存続中は対応する旧世代・artifactも容量を使用し続ける。
+これは新しいDB回収APIを追加する契約ではない。予約と対応しない世代には従来の
+GC規則を適用する。導入前に完成証拠が回収済みの場合は証拠を推測再生成せず、
+既存の復旧契約で扱う。
