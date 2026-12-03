@@ -127,3 +127,22 @@ python3.12 -B -m unittest discover -s scripts -p 'test_*.py' -v
 合成bundle/Mod証跡の失敗注入と、自己終了型Python親子・実socket・RCON応答のnative試験を区別します。
 合成試験はMinecraftの保存往復を証明しません。許可後の実二枠・Management API・RCON・再起動は別試験です。
 quota/空き確認は開始時の余裕確認であり、将来の無制限なデータ増加やFSの停電耐久性を保証しません。
+
+
+## 未起動PG貸出の返却
+
+既存releaseは、独立承認PGの現在貸出でMを一度も起動予約していない場合に限り、
+準備済みREADYと、既存完成世代を借りた直後の未準備LEASED_STOPPEDにも対応する。
+payload/成功resultは従来のまま。空枠・SQLite・起動後の正常停止の条件は維持する。
+
+取得監査から現在epochの起動履歴を照合し、正式PG正常点・元process/group終端・
+H/lookupの閉門、writer/pending/操作予約不在を確認してから貸出を解除する。
+DB/世代/backupと確認済みの永久DB保護予約は保持し、runtime停止証拠を合成しない。
+H資源CLOSEDだけでは元Edit UNKNOWNを解決したことにならず、返却できない。
+期限切れ・復旧待ちの例外は追加しない。応答喪失は同operationId/同payloadの
+明示再提示で確認し、別IDで自動再送しない。
+
+new_game正常点は返却できるが、正式Hの編集開始条件ではない。
+停止中編集にはgame_saved/offline_edited/maintenance_completeを持つ正式世代が必要。
+Managerは自分のACTIVE leaseとownerをlease-checkで検査し、Editorをdrainして
+writer-closeの資源終端・閉門を確認後にreleaseを送る。成功時だけ保持leaseを外す。

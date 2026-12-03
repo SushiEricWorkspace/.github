@@ -307,6 +307,11 @@ class Registry:
                 with self.transaction(read_only=True) as connection:
                     require(not connection.execute("SELECT 1 FROM runtime_operations WHERE command='gc-apply' AND status!='COMPLETED'").fetchone(),
                             "RECOVERY_REQUIRED", "GCの途中証跡を照合するまで新しい参照操作を開始できません")
+            if command == "release" and type(payload) is dict and "instanceId" in payload:
+                from .supervisor import private_lock
+                instance = identifier(payload["instanceId"], "instanceId")
+                with private_lock(self.root / "manager/locks" / f"instance-{instance}.lock"):
+                    return self._execute(command, payload, operation_id=operation_id, dry_run=dry_run)
             result = self._execute(command, payload, operation_id=operation_id, dry_run=dry_run)
             if command == "shutdown-idle" and result.get("shutdown") and not dry_run:
                 self.stopping = True
@@ -354,6 +359,14 @@ class Registry:
                         "expiresAt": row["expires"], "state": row["state"], "pending": row["pending"],
                         **self.writer.summary(connection, row)}
         if command == "release":
+            if payload["instanceId"] in self.runtime.postgresql:
+                with self.transaction(read_only=True) as connection:
+                    row = self._instance(connection, payload["instanceId"])
+                if row["generation"] is not None:
+                    from .postgresql_release import release
+                    result = release(self, payload, operation_id, dry_run)
+                    if result is not None:
+                        return result
             with self.transaction(read_only=True) as connection:
                 releasing = dict(self._instance(connection, payload["instanceId"]))
             if releasing["lease"] is not None and releasing["generation"] is not None:

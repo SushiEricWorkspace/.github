@@ -71,6 +71,8 @@ class GcControl:
             snapshots = [dict(r) for r in connection.execute("SELECT * FROM snapshots ORDER BY created DESC,id DESC")]
             runs = [json.loads(r[0]) for r in connection.execute("SELECT record FROM runs")]
             reservations = {r[0] for r in connection.execute("SELECT reference FROM reservations")}
+            database_reservations = {tuple(r) for r in connection.execute(
+                "SELECT instance,operation FROM reservations WHERE reference LIKE 'pg-database:%'")}
             pins = set(self._meta(connection, "gcPins", []))
             retired = set(self._meta(connection, "gcRetiredTemplates", []))
             policy = self._meta(connection, "gcPolicy", DEFAULT_POLICY)
@@ -136,9 +138,10 @@ class GcControl:
             plain_path(generations)
             for path in generations.iterdir():
                 plain_path(path)
-                if "generation:" + path.name in reservations:
-                    protected.add("generation:" + row["id"] + "/" + path.name)
                 record = read_json(path / "generation.json")
+                if ("generation:" + path.name in reservations
+                        or (row["id"], record.get("allocationOperationId")) in database_reservations):
+                    protected.add("generation:" + row["id"] + "/" + path.name)
                 protected.add("artifact:" + record["artifactId"])
         return protected, snapshots, runs, policy
 
