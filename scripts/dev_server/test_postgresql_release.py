@@ -554,3 +554,155 @@ class WriterReleaseTests(RegistryFixture, unittest.TestCase):
         with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
             result = self.invoke("release", self.token)
         self.assertTrue(result["ok"], result)
+
+class StoppedReleaseTests(RegistryFixture, unittest.TestCase):
+    setUp = ReleaseTests.setUp
+    prepare = ReleaseTests.prepare
+    row = ReleaseTests.row
+    ready = ReleaseTests.ready
+    invoke = ReleaseTests.invoke
+    release_ok = ReleaseTests.release_ok
+    rejected = ReleaseTests.rejected
+    retained_database = ReleaseTests.retained_database
+
+    def stopped(self):
+        from datetime import datetime, timezone
+        from .build_inputs import digest
+        from . import storage
+        from unittest.mock import Mock
+        self.ready()
+        self.backend.state.update(stateRevision=1, phase=dict(type="game_saved"))
+        self.registry.runtime.process_adapter = Mock()
+        self.registry.runtime.process_adapter.identity.return_value = None
+        self.registry.runtime.process_adapter.recorded_members.return_value = []
+        gone = patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True)
+        self.gone = gone.start()
+        self.addCleanup(gone.stop)
+        self.proof_path = self.root / "instances/persistent-01/diagnostics/normal-run/proof.json"
+        self.proof_path.parent.mkdir(parents=True)
+        manifest = self.destination / "runtime/runtime.json"
+        identity = dict(pid=424242, startMillis=1000, startId="1000", bootId="fixture-boot")
+        proof = dict(schemaVersion=1, instanceId=self.token["instanceId"], generationId=self.generation,
+            startNonce="normal-nonce", phase="STOPPED", requiresSupervisorProcessExit=True,
+            requiresExternalWriterDrain=True, modSaveCompleted=True, vanillaShutdownTailReached=True,
+            identity=dict(pid=identity["pid"], processStartedAt=datetime.fromtimestamp(1,timezone.utc).isoformat(),
+                cwd=str(self.destination), artifactId=self.request["artifactId"],
+                runtimeManifestSha256=digest(manifest.read_bytes()), runtimeManifest=str(manifest)),
+            startup=dict(ready=True,managementEnabled=True,managementStarted=True,unknownWriters=[],
+                roots=dict(world=str(self.destination/"world"),config=str(self.destination/"config"),
+                    modConfig=str(self.destination/"config/SushiEricServerMod"))),
+            saves=dict(failures=[],pendingWriters=0,drained=True,success=True,
+                results={k:True for k in ("management-drain","money-history","shop-history","shop-stocks","player-data")}))
+        raw = canonical(proof)
+        storage.write(self.proof_path,raw)
+        self.run = dict(runId="normal-run",instanceId=self.token["instanceId"],generationId=self.generation,
+            artifactId=self.request["artifactId"],nonce="normal-nonce",endpoints=dict(management=None),startOperationId="normal-start",
+            startRequestHash="f"*64,creation=dict(pid=identity["pid"]),identity=identity,
+            proofPath=str(self.proof_path),manifestHash=digest(manifest.read_bytes()),proofHash=digest(raw),
+            stopRequested=True,stopAcknowledged=True,jvmAndChildrenExited=True,runtimeSaveCompleted=True,exitCode=0)
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                ("normal-start","f"*64,"start",self.token["instanceId"],"COMPLETED","{}"))
+            c.execute("INSERT INTO audit(at,operation,command) VALUES(?,?,?)",(self.now,"normal-start","start"))
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",("normal-run",self.token["instanceId"],self.generation,canonical(self.run).decode()))
+            c.execute("INSERT INTO run_admission VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("normal-run",self.token["instanceId"],self.token["leaseId"],self.token["epoch"],
+                 self.generation,"normal-nonce","BLOCKED",0,None,"normal-start"))
+            c.execute("UPDATE instances SET state='LEASED_STOPPED',run_id='normal-run',runtime_proof=? WHERE id=?",
+                (canonical(dict(runId="normal-run",nonce="normal-nonce",proofHash=digest(raw))).decode(),self.token["instanceId"]))
+
+    def reservations(self):
+        with self.registry.transaction(read_only=True) as c:
+            return [tuple(r) for r in c.execute("SELECT * FROM reservations ORDER BY operation,reference")]
+
+    def test_normal_m_stop_keeps_database_reservation_and_point(self):
+        self.stopped()
+        before = self.reservations()
+        state = canonical(self.backend.state)
+        self.release_ok()
+        self.assertEqual(before,self.reservations())
+        self.assertEqual(state,canonical(self.backend.state))
+
+    def test_after_offline_edits_and_old_database_reservation(self):
+        self.stopped()
+        self.retained_database()
+        self.backend.state.update(stateRevision=3,phase=dict(type="offline_edited"))
+        before = self.reservations()
+        state = canonical(self.backend.state)
+        self.release_ok()
+        self.assertEqual(before,self.reservations())
+        self.assertEqual(state,canonical(self.backend.state))
+
+    def test_pending_reference_is_not_a_permanent_database_exception(self):
+        self.stopped()
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                ("pending-copy","artifact:"+"a"*64,self.token["instanceId"],self.token["leaseId"],self.token["epoch"]))
+        self.rejected("BUSY")
+
+    def test_other_instance_allocation_is_rejected(self):
+        self.stopped()
+        journal = self.retained_database()
+        operation = json.loads((journal/"request.json").read_bytes())["operationId"]
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET instance='persistent-02' WHERE id=?",(operation,))
+        self.rejected("BUSY")
+
+    def test_other_generation_completion_is_rejected(self):
+        self.stopped()
+        journal = self.retained_database()
+        request = json.loads((journal/"request.json").read_bytes())
+        record = self.destination.parent/request["target"]["generation"]/"generation.json"
+        value = json.loads(record.read_bytes());value["generationId"]=str(uuid.uuid4())
+        record.write_bytes(canonical(value))
+        self.rejected("PROOF_REQUIRED")
+
+    def test_formal_point_binding_mismatch_is_rejected(self):
+        self.stopped()
+        self.backend.state["binding"]["worldUuid"]=str(uuid.uuid4())
+        self.rejected("RECOVERY_REQUIRED")
+
+    def test_new_game_is_not_normal_m_save(self):
+        self.stopped()
+        self.backend.state = json.loads(json.dumps(self.pg._allocation(self.request["operationId"])[1]["data"]["status"]["state"]))
+        self.rejected("RECOVERY_REQUIRED")
+
+    def test_m_group_exit_must_be_confirmed(self):
+        self.stopped()
+        self.gone.return_value=False
+        self.rejected("PROCESS_MISMATCH")
+
+    def test_current_admission_must_be_blocked_and_bound(self):
+        self.stopped()
+        for field,value,original in (("nonce","different","normal-nonce"),("gate","OPEN","BLOCKED")):
+            with self.subTest(field=field):
+                with self.registry.transaction() as c:
+                    c.execute("UPDATE run_admission SET "+field+"=?",(value,))
+                self.rejected("PROOF_REQUIRED")
+                with self.registry.transaction() as c:
+                    c.execute("UPDATE run_admission SET "+field+"=?",(original,))
+
+    def test_incomplete_allocation_is_not_a_database_exception(self):
+        self.stopped()
+        journal=self.retained_database()
+        operation=json.loads((journal/"request.json").read_bytes())["operationId"]
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET status='PENDING' WHERE id=?",(operation,))
+        self.rejected("RECOVERY_REQUIRED")
+
+    def test_normal_stop_proof_is_not_optional(self):
+        self.stopped()
+        proof=json.loads(self.proof_path.read_bytes());proof["modSaveCompleted"]=False
+        self.proof_path.write_bytes(canonical(proof))
+        self.rejected("PROOF_MISMATCH")
+
+    def test_normal_dry_run_and_replay(self):
+        self.stopped()
+        before=self.row()
+        self.assertTrue(self.invoke(operation="normal-preview",dry=True)["ok"])
+        self.assertEqual(before,self.row())
+        self.release_ok(operation="normal-release")
+        with patch.object(self.backend,"runtime_host",side_effect=AssertionError("再probe")):
+            response=self.invoke(operation="normal-release")
+        self.assertTrue(response["ok"],response)
+        self.assertTrue(response["result"]["replayed"])
