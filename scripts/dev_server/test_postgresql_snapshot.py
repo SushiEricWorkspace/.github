@@ -42,7 +42,7 @@ class FakeSnapshot:
 
     def runtime(self, deadline):
         self.step("runtime")
-        return dict(gav="fixture:model:0.4.0", sha256="a" * 64, pgDumpVersion="18.7", pgRestoreVersion="18.7")
+        return dict(gav="fixture:model:0.5.0", sha256="a" * 64, pgDumpVersion="18.7", pgRestoreVersion="18.7")
 
     def connect(self, request, enabled, **kwargs):
         self.step("maintenance-on" if enabled else "maintenance-off")

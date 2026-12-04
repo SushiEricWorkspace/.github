@@ -33,9 +33,9 @@ class ReleaseInputTests(unittest.TestCase):
             z.writestr("README.md", b"guide")
             z.writestr("lib/model.jar", model)
         expected = expected_files(self.selected)
-        if self.core_version == "0.2.0":
+        if self.core_version in {"0.2.0", "0.3.0"}:
             expected.append(dict(coordinate=self.selected["combatCoreCoordinate"], extension="module", classifier="",
-                                 filename="sushieric-combat-core-0.2.0.module"))
+                                 filename=f"sushieric-combat-core-{self.core_version}.module"))
         for item in expected:
             coordinate = item["coordinate"]
             if item["extension"] == "pom":
@@ -61,7 +61,8 @@ class ReleaseInputTests(unittest.TestCase):
                             (item["coordinate"] == self.selected["combatCoreCoordinate"]) == (repo == "SushiEricCombatCore")]
             destination = "https://maven.pkg.github.com/sushiericworkspace/" + repo
             record = dict(repository="SushiEricWorkspace/" + repo, version=version, commit=commit,
-                          workingTreeClean=True, destination=destination, remoteVerification=dict(result="verified"),
+                          workingTreeClean=True, publicationExecuted=True, destination=destination,
+                          remoteVerification=dict(allHashesMatch=True, tagCommit=commit),
                           artifacts=[dict(coordinate=item["coordinate"] +
                             (":runtime@zip" if item["extension"] == "zip" else ""),
                             file=Path(item["path"]).name, sha256=item["sha256"]) for item in publications])
@@ -90,10 +91,34 @@ class ReleaseInputTests(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(portable))
 
     def test_self_consistent_fake_commit_rejected_against_release(self):
-        self.replace_evidence(lambda record: record.update(commit="c" * 40))
+        self.replace_evidence(lambda record: (record.update(commit="c" * 40), record["remoteVerification"].update(tagCommit="c" * 40)))
         verify_libraries(self.lock)
         with self.assertRaisesRegex(ContractError, "Release添付原本"):
             verify_libraries(self.lock, online=True)
+
+    def test_publication_confirmation_requires_completed_matching_release(self):
+        changes = (
+            lambda record: record.update(publicationExecuted=False),
+            lambda record: record.pop("publicationExecuted"),
+            lambda record: record.update(workingTreeClean=False),
+            lambda record: record["remoteVerification"].update(allHashesMatch=False),
+            lambda record: record["remoteVerification"].pop("allHashesMatch"),
+            lambda record: record["remoteVerification"].update(tagCommit="d" * 40),
+            lambda record: record["remoteVerification"].pop("tagCommit"),
+            lambda record: record.update(remoteVerification=dict(result="verified")),
+        )
+        for change in changes:
+            saved = deepcopy(self.lock)
+            path = Path(saved["publicationEvidence"][0]["path"])
+            original = path.read_bytes()
+            with self.subTest(change=change):
+                try:
+                    self.replace_evidence(change)
+                    with self.assertRaisesRegex(ContractError, "発行・取得後照合"):
+                        verify_libraries(self.lock)
+                finally:
+                    path.write_bytes(original)
+                    self.lock = saved
 
     def test_tag_mismatch_rejected(self):
         key = ("SushiEricWorkspace/SushiEricDataModel", "0.3.0")
@@ -114,7 +139,7 @@ class ReleaseInputTests(unittest.TestCase):
     def test_fake_commit_cannot_reach_compile(self):
         from .test_build_dev_runtime import build_dev_runtime as builder
         import sys
-        self.replace_evidence(lambda record: record.update(commit="c" * 40))
+        self.replace_evidence(lambda record: (record.update(commit="c" * 40), record["remoteVerification"].update(tagCommit="c" * 40)))
         path = self.root / "fake-input.json"
         path.write_bytes(canonical(self.lock))
         task = self.root / "worktrees/task-113"

@@ -38,7 +38,7 @@ class SnapshotBackendTests(unittest.TestCase):
         b.java = self.root / "bundle/jdk/bin/java"
         b.classpath = [self.root / "bundle/host.jar"]
         b.host_files = {str(b.session_source.with_name("PostgresSnapshotSession.java")): "a" * 64}
-        b.model_runtime = dict(gav="fixture:model:0.4.0", sha256="b" * 64)
+        b.model_runtime = dict(gav="fixture:model:0.5.0", sha256="b" * 64)
         suffix = ".exe" if os.name == "nt" else ""
         b.tools = dict(directory=str(self.root / "tools"),
                        files={name + suffix: "c" * 64 for name in ("psql", "pg_dump", "pg_restore")})

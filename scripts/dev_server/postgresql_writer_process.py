@@ -1,4 +1,4 @@
-"""正式0.4.0 H/lookupの所有stdio。本文は有界なメモリだけに保持する。"""
+"""正式0.5.0 H/lookupの所有stdio。本文は有界なメモリだけに保持する。"""
 
 from contextlib import ExitStack
 import errno

@@ -30,7 +30,7 @@ class PostgresqlWriterTests(unittest.TestCase):
                          for name in host["classpath"]),
                          "io.github.sushiericworkspace.sushiericdatamodel.database.host.PostgresWriterCli",
                          "--settings", str(self.settings)], command)
-        self.assertEqual("io.github.sushiericworkspace:sushieric-datamodel-host-adapter:0.4.0", host["coordinate"])
+        self.assertEqual("io.github.sushiericworkspace:sushieric-datamodel-host-adapter:0.5.0", host["coordinate"])
         self.assertFalse((self.bundle / "adapter/offline-controller").exists())
         self.assertFalse(self.settings.exists())
 

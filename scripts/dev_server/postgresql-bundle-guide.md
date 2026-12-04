@@ -6,10 +6,10 @@
 
 ## 基準と再利用
 
-- .github: feature/issue-148、起点main `7dcd756327f9f77ea2481d4b058a40e7304f11dc`。引継ぎ済みのremote照合を再利用し、開始時のHEAD/origin/main一致とcleanを確認する。developはない。
-- Mod: `9ba5ae3a8ca5c17228a7cc4b155226281a68fb86`（PR #634〜#642の固定契約とPR #643のDarwin dyld有界再観測）。正式入力正本hashと公開vectorは不変。
-- DataModel/Host: 0.4.0、`aa0a3b7ed4221eae79c82acde15db536620548ca`。
-- Core: 0.2.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
+- .github: feature/issue-64、後続pin更新の基準main `5676cfe211e82151db4d550e8a8113b766a12f7d`。fetch後の祖先関係を確認し、ff-onlyで更新した。developはない。
+- Mod: `6c51e2f5ae46969b30bd5c1dc2c734809966837d`（#644）。正式入力正本のSHA-256は `1e0c4b3de0928c419baed0a378983b11f58e977cff505d6c77bc28bcbe15d560`。
+- DataModel/Host: 0.5.0、`e519fa64e062302e44813175c261852b0aaae55a`。
+- Core: 0.3.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
 
 `release_inputs`の原本/タグ/POM/Host照合、Freezerとbundle hash、source lock、Registryの短いtransactionを再利用する。追加依存や自作migration/IPC/lock serviceは不要。Registry sqlite3を維持する。他ownerの#64 worktreeへ書き込まない。
 
@@ -90,3 +90,23 @@ inputs/generated-resources.json version 2へresources、mojangDownloads、profil
 
 
 追補v2.2ではloom-minecraftのintermediary元artifactにentry=mappings/mappings.tinyとentrySha256を持たせ、loom-intermediary-tiny originの実fileへ結ぶ。両pathのcompile前lock・artifacts同一性・entrySha256とtiny SHA-256の一致、JAR内entryとtinyのbytes完全一致をfreeze/verifyで要求する。entry欠落・加工済みの不一致を推測で救済しない。実DLIのgroupが空の場合も空の宣言と完全一致し、profile/役割境界を変えず受理する。
+
+## 正式0.5.0 / Core 0.3.0への更新
+
+正式7成果物のhash/originは固定Modの正本だけを参照し、Core 0.2.0を
+DataModel 0.5.0依存として扱わない。発行lockはpublicationExecuted、
+workingTreeClean、remoteVerification.allHashesMatch=trueとtagCommitの一致を要求する。
+Core moduleはMod用6件と分離したpostgresqlCoreModuleに保持する。
+
+Host ZIPのdocs/vector/licenseは0.5.0の正式配布をそのままfreeze/verifyする。
+Pのmod-control-vectors-v3-pg.jsonは#644の原本とbytes一致
+（LF SHA-256: 586c97feac6ea9fb84b46b7ac9f5cdba85c24afa70f26e0bacfb05702d90db3e）。
+合成wire相関vectorの一致をDarwin nativeやC4実受入の成功へ読み替えない。
+
+Darwinの永続identityはVolume UUID＋符号なし64bit FILEIDになり、
+旧0.4.0のdeviceによるidentityとは非互換。旧run・world・settings・容量/承認証拠・
+snapshot・bundle・buildを保持し、新しいfixture/settings/承認証拠を生成する。
+既存deviceの書換え、自動移行、元保存の再送、期限延長や強制解除は行わない。
+配置/settings/容量、TOKEN/世代/binding/本文hash、HのOS world lock、PG fenceと
+COMPLETE相関の検査を維持する。#54媒体moduleの変更は含めない。
+Mac転送・通常OS再起動・実画面を伴うC4再受入は別承認の工程とする。
