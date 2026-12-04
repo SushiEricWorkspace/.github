@@ -1,6 +1,6 @@
 # 案Bの単一Host H
 
-停止中PG worldの編集は、Manager writer sessionごとの単一H本人が正式DataModel/Host 0.4.0の`PostgresWriterCli`を使う。操作別W・owner専用C・終了観測専用子は作らない。
+停止中PG worldの編集は、Manager writer sessionごとの単一H本人が正式DataModel/Host 0.5.0の`PostgresWriterCli`を使う。操作別W・owner専用C・終了観測専用子は作らない。
 
 `postgresql_writer.writer_command(bundle, settings)`は、全bundleとHost ZIP/POM・展開JAR・Mod固定DataModelとの一致を既存検証で確認し、同じOS/architectureの固定JDK/Host classpathと`--settings`だけを返す。旧bundleや旧C/W/汎用Hostへのfallbackはない。設定fileの内容を読んだり、Hを起動したり、worldの起動許可を与えたりはしない。
 

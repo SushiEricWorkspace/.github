@@ -42,7 +42,7 @@ PG媒体はmanifest schemaVersion 2、root集合はdata/・postgresql/・evidenc
 
 - postgresql/: 公開Data媒体を変更せず収録。world/・shop_data/・database.dump・.snapshot-operation/plan.json・manifest.jsonです。Data manifestが正常停止点、DB identity/marker、schema/checksum、sequence、runtime/tool版、dump/file hashを結びます。DB全表の独自hashは作りません。
 - data/: rootのserver.propertiesとaccount file、既存分類済みconfigの追加fileです。world/shopやpostgresql.json、secret/passfileを混ぜません。既存のport/RCON秘密/管理設定の除去を再利用します。
-  固定Modの共通configはmining/moneyとweapon_scoreの既知数値slotを保存します。weapon_scoreのitem/stat名は固定DataModel 0.4.0の集合に限定し、有限の非負値だけを受理します。未知キー・文字列・YAML拡張は拒否し、設定値を既定値へ置換しません。
+  固定Modの共通configはmining/moneyとweapon_scoreの既知数値slotを保存します。weapon_scoreのitem/stat名は固定DataModel 0.5.0の集合に限定し、有限の非負値だけを受理します。未知キー・文字列・YAML拡張は拒否し、設定値を既定値へ置換しません。
 - evidence/: source-point.json、completed-point.json、stop-proof.json、save-request.json、save-response.json。元停止proofと原文hashを不変に束縛します。
 - 外側manifest: 元operation/request・generation/artifact・layout・停止proof・Data manifest/plan・容量確認・tool閉包・実DB catalog・完了記録・追加file/evidence hashを束縛します。COMPLETEは外側manifestの元bytesのhashです。
 

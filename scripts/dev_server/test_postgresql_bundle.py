@@ -24,7 +24,7 @@ SHADOW_CLASSES = ("io/github/sushiericworkspace/sushiericdatamodel/database/host
 class PostgresqlBundleTests(unittest.TestCase):
     def setUp(self):
         release = test_release_inputs.ReleaseInputTests()
-        release.model_version, release.core_version = "0.4.0", "0.2.0"
+        release.model_version, release.core_version = "0.5.0", "0.3.0"
         release.setUp()
         self.addCleanup(release.doCleanups)
         self.release, self.fixture, self.lock = release, release.fixture, release.lock

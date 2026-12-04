@@ -11,6 +11,7 @@ from .contracts import ContractError, validate_relative_path
 from .database_adapter import _archive, _pom
 
 GROUP = "io.github.sushiericworkspace"
+CORE_MODULE_COORDINATES = {f"{GROUP}:sushieric-combat-core:{version}" for version in ("0.2.0", "0.3.0")}
 MODULES = ("sushieric-datamodel", "sushieric-datamodel-host-adapter", "sushieric-combat-core")
 SEMVER = (r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
           r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
@@ -59,7 +60,7 @@ def verify_publication_layout(lock):
     require(len(lock["publications"]) == len(expected) and
             {key(entry) for entry in lock["publications"]} == {key(entry) for entry in expected},
             "Mod用の正式6成果物の配置が一致しません")
-    if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
+    if selected["combatCoreCoordinate"] in CORE_MODULE_COORDINATES:
         require("postgresqlCoreModule" in lock and key(lock["postgresqlCoreModule"]) ==
                 (selected["combatCoreCoordinate"], "module", ""), "管理側のCore module固定入力が必要です")
 
@@ -112,9 +113,9 @@ def verify_libraries(lock, root=None, *, online=False):
                                   selected["combatCoreCoordinate"].split(":")[-1]), "選択GAVが不正です")
     expected = expected_files(selected)
     verify_publication_layout(lock)
-    if selected["combatCoreCoordinate"] == f"{GROUP}:sushieric-combat-core:0.2.0":
+    if selected["combatCoreCoordinate"] in CORE_MODULE_COORDINATES:
         expected.append(dict(coordinate=selected["combatCoreCoordinate"], extension="module", classifier="",
-                             filename="sushieric-combat-core-0.2.0.module"))
+                             filename=f"sushieric-combat-core-{selected['combatCoreCoordinate'].split(':')[-1]}.module"))
     key = lambda entry: (entry["coordinate"], entry["extension"], entry["classifier"])
     publications = publication_inputs(lock)
     path_field = "path" if root is None else "file"
@@ -144,8 +145,10 @@ def verify_libraries(lock, root=None, *, online=False):
         require(entry["sha256"] not in evidence, "発行証跡が重複しています")
         require(re.fullmatch(r"[0-9a-f]{40}", record.get("commit", "")) is not None
                 and record.get("workingTreeClean") is True
-                and isinstance(record.get("remoteVerification", {}).get("result"), str)
-                and bool(record["remoteVerification"]["result"]), "発行・取得後照合の記録が必要です")
+                and record.get("publicationExecuted") is True
+                and record.get("remoteVerification", {}).get("allHashesMatch") is True
+                and record["remoteVerification"].get("tagCommit") == record["commit"],
+                "発行・取得後照合の記録が必要です")
         if online:
             require(record["repository"] in ("SushiEricWorkspace/SushiEricDataModel", "SushiEricWorkspace/SushiEricCombatCore"),
                     "発行元repositoryが不正です")

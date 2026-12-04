@@ -1,6 +1,6 @@
 # 用途別PG割当（S3）
 
-固定DataModel 0.4.0の公開APIへ接続する。GAV・既存Data/Mod API・Registry sqlite3のschemaは変更しない。既存のprepare/start/restore/reset/templateの公開入口をPGへ開放せず、S4/S5/#54の内部接続点を提供する。
+固定DataModel 0.5.0の公開APIへ接続する。GAV・既存Data/Mod API・Registry sqlite3のschemaは変更しない。既存のprepare/start/restore/reset/templateの公開入口をPGへ開放せず、S4/S5/#54の内部接続点を提供する。
 
 ## 受付と独立設定
 
@@ -58,7 +58,7 @@ accept-postgresql-allocation.pyは明示した新しい専用root/portと固定a
 
 ## S5の限定復元/adopt接続（Windows）
 
-復元順序はsession-handoff-20261101/RESTORE-ORDER-CONTRACT.md（2026-11-30メイン確定）の追補を正本とする。旧DESIGN/SLICESの「検証→ACL→adopt」は、固定Data 0.4.0では次の順序へ置き換える。
+復元順序はsession-handoff-20261101/RESTORE-ORDER-CONTRACT.md（2026-11-30メイン確定）の追補を正本とする。旧DESIGN/SLICESの「検証→ACL→adopt」は、固定Data 0.5.0では次の順序へ置き換える。
 
 復元直前容量/実配置再確認→固定archive全schema/data/post-data→callerの内容照合→owner/ACL設定→公開session.adopt(COMPLETE evidence)内のREAD ONLY検証/ACL再検査/新identity採用→正常記録→Registry/active→start CONNECT。
 

@@ -8,11 +8,11 @@ from .build_inputs import canonical, digest, regular_bytes
 from .contracts import ContractError, validate_relative_path
 
 
-MOD_COMMIT = "9ba5ae3a8ca5c17228a7cc4b155226281a68fb86"
-INPUTS_SHA256 = "8660ee977f3b3b435881f0326942b8fd01aebd93412b9e3fc6760fb08ebb65d2"
+MOD_COMMIT = "6c51e2f5ae46969b30bd5c1dc2c734809966837d"
+INPUTS_SHA256 = "1e0c4b3de0928c419baed0a378983b11f58e977cff505d6c77bc28bcbe15d560"
 SOURCE_INPUTS = "gradle/postgresql-release-inputs.json"
 BUNDLE_INPUTS = "inputs/postgresql-release-inputs.json"
-MODEL_COORDINATE = "io.github.sushiericworkspace:sushieric-datamodel:0.4.0"
+MODEL_COORDINATE = "io.github.sushiericworkspace:sushieric-datamodel:0.5.0"
 MOD_OUTPUTS = "inputs/mod-outputs.json"
 MOD_OUTPUT_PATHS = {f"build/{kind}/{source_set}"
                     for kind in ("classes/java", "classes/kotlin", "resources")

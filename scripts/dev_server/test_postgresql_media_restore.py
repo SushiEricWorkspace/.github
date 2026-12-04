@@ -33,7 +33,7 @@ class MediaRestoreTests(unittest.TestCase):
             (self.path / "data" / name).write_bytes(raw)
             self.files.append(dict(path=name, size=len(raw), sha256=digest(raw)))
         self.backend.tools = dict(files={"pg_restore": "a"*64})
-        self.backend.model_runtime = dict(gav="fixture:0.4.0", sha256="b"*64)
+        self.backend.model_runtime = dict(gav="fixture:0.5.0", sha256="b"*64)
         self.manifest = dict(snapshotId="source", artifactId=self.request["artifactId"],
             postgresql=dict(manifestSha256=self.request["snapshotSha256"], tools=self.backend.tools["files"],
                             runtime=self.backend.model_runtime), files=self.files)
