@@ -1,4 +1,4 @@
-"""未起動貸出だけを、正式PG点と永続履歴の照合後に返却する。"""
+"""PG貸出を、正式正常点・永続履歴・所有資源の照合後に返却する。"""
 import hashlib
 import json
 import time
@@ -80,7 +80,7 @@ def _gone(record):
             "PROCESS_MISMATCH", "元process/groupの終端を確認できません")
 
 
-def _resources(row, snapshot):
+def _resources(row, snapshot, *, started=False):
     for meta in snapshot["hosts"]:
         if meta.get("creation"):
             _gone(meta)
@@ -97,7 +97,9 @@ def _resources(row, snapshot):
             gates = [a for a in snapshot["admissions"] if a["run"] == item["id"]]
             require(len(gates) == 1, "PROOF_REQUIRED", "旧Mの受付正本が一意ではありません")
             gate = gates[0]
-            require(gate["epoch"] < row["epoch"] and gate["lease"] != row["lease"]
+            prior = gate["epoch"] < row["epoch"] and gate["lease"] != row["lease"]
+            current = started and gate["epoch"] == row["epoch"] and gate["lease"] == row["lease"]
+            require((prior or current)
                     and gate["generation"] == item["generation"] == run.get("generationId")
                     and gate["nonce"] == run["nonce"] and gate["gate"] == "BLOCKED"
                     and gate["start_operation"] == run.get("startOperationId")
@@ -149,7 +151,7 @@ def _reservations(registry, pg, row, snapshot, current):
 
 
 def release(registry, payload, operation, dry_run):
-    """既存releaseのPG未起動経路。現在貸出で起動済みなら従来の正常停止経路へ返す。"""
+    """既存releaseのPG経路。起動済み貸出は実Mの正常停止証拠も要求する。"""
     received = time.monotonic()
     fingerprint = hashlib.sha256(json.dumps(dict(command="release", payload=payload), sort_keys=True).encode()).hexdigest()
     with registry.transaction(read_only=True) as connection:
@@ -166,9 +168,10 @@ def release(registry, payload, operation, dry_run):
         registry._token(row, payload)
         require(row["state"] in {"READY", "LEASED_STOPPED"}, "NOT_STOPPED", "停止中の貸出だけ返却できます")
         started = _history(connection, row)
-        if started and row["state"] == "LEASED_STOPPED" and row["generation_bound"] and row["runtime_proof"]:
-            return None
-        require(not started, "PROOF_REQUIRED", "現在貸出にMの起動履歴があります")
+        if started:
+            require(row["state"] == "LEASED_STOPPED" and row["generation_bound"]
+                    and row["run_id"] is not None and row["runtime_proof"],
+                    "PROOF_REQUIRED", "現在貸出のM正常停止証拠が必要です")
     pg = registry.runtime.postgresql[row["id"]]
     deadline = received + min(30, pg.prepare_timeout_seconds)
     lock = registry.writer.postgresql.locks[row["id"]]
@@ -177,18 +180,22 @@ def release(registry, payload, operation, dry_run):
         with registry.transaction(read_only=True) as connection:
             row, snapshot = _checked(registry, connection, payload)
         generation = registry.runtime._active_generation(row)
+        if started:
+            registry.generation._stopped(row)
         _, current = pg.settings(row, generation)
         _reservations(registry, pg, row, snapshot, current)
-        _resources(row, snapshot)
+        _resources(row, snapshot, started=started)
         try:
-            pg.stopped(row, generation, deadline, capacity=False)
+            state = pg.stopped(row, generation, deadline, capacity=False)
+            require(not started or state["phase"]["type"] != "new_game",
+                    "RECOVERY_REQUIRED", "M正常保存後のPG正常点が必要です")
         except (ContractError, OSError, ValueError):
             raise RegistryError("RECOVERY_REQUIRED", "PGの正常点/DB/排他を確認できません") from None
         require(time.monotonic() < deadline, "RECOVERY_REQUIRED", "PG返却の照合期限を超過しました")
         with registry.transaction(read_only=dry_run) as connection:
             checked, observed = _checked(registry, connection, payload)
             require(checked == row and observed == snapshot, "STALE_OPERATION", "返却照合中に元貸出・資源が変更されました")
-            require(not _history(connection, checked), "PROOF_REQUIRED", "返却照合中にM起動が予約されました")
+            require(_history(connection, checked) == started, "PROOF_REQUIRED", "返却照合中にM起動履歴が変更されました")
             require(time.monotonic() < deadline, "RECOVERY_REQUIRED", "PG返却の確定期限を超過しました")
             if dry_run:
                 return dict(dryRun=True, wouldExecute="release", instanceId=row["id"])

@@ -146,3 +146,11 @@ new_game正常点は返却できるが、正式Hの編集開始条件ではな�
 停止中編集にはgame_saved/offline_edited/maintenance_completeを持つ正式世代が必要。
 Managerは自分のACTIVE leaseとownerをlease-checkで検査し、Editorをdrainして
 writer-closeの資源終端・閉門を確認後にreleaseを送る。成功時だけ保持leaseを外す。
+
+
+## M正常停止済みPG貸出の返却
+
+M起動歴があるPG貸出は、LEASED_STOPPED・世代束縛・本物の正常停止証拠と全資源終端を照合する。
+正当なDB永久予約は割当完成証拠・正式PG正常点・世代/クラスタ/DBとの対応を検証して保持し、存在だけでBUSYにしない。
+READY一般、未解決操作、途中予約、new_gameの正常保存への読み替えは許可しない。
+未起動判定・要求4項目・成功resultは維持する。[PG返却契約](postgresql-release-guide.md)を参照。
