@@ -237,7 +237,7 @@ startupとreadbackは同sessionで同時に進めず、先行処理中は受信f
 失敗時はmutation前に保持したP checkpointから元起動を保全し、wire原文の保全とは別transactionにします。
 malformed/競合wireの保全不能で元startの保全を止めず、descriptor結束commitの返答不明も同じ保全対象です。
 
-fresh Registry v5にはrunごとのlease/epoch/generation/nonce・門・revisionを保持します。
+fresh Registry v6にはrunごとのlease/epoch/generation/nonce・門・revisionを保持します。
 旧v4 DB/markerは拒否・保全し、自動ALTER、旧root再初期化や原本の書換えは行いません。
 通常startは従来の起動proofと同transactionで門を開き、通常stopは既pending/claim保護を維持して
 停止予約と閉門を同transactionで行います。門行欠落をOPENへ補完しません。
@@ -434,3 +434,9 @@ P内の承認入力媒体をMod実装の待ち条件にせず、同時に実P-M�
 ACK前/後・ready失敗/commit返答不明・同BOUND読戻し・元start再要求、
 二重complete/参照二重解放0、4worker飢餓と未終端slot拒否の交差を対象とします。
 この文書の合意は実装/実P-M/Profile採用・両OS受入の成功ではなく、停止全保存/exitの証明でもありません。
+
+### STOP_BLOCKの終了通知
+
+正規に閉じたLOGICALは接続終了を照合し、Completion.writersの物理的な死亡必須集合へ含めません。DATABASE_PROXYは元proxy/childの実終了証明が必要です。元open/close・資源種別・未完了操作の履歴を削除して空集合にしません。
+
+制御sessionのdoneは成功または確定失敗の終端通知です。内側失敗は元要求・応答、RECOVERY_REQUIRED、不明I/Oを保全してerrorと通知を公開し、元stopは既存CONTROL_UNKNOWNを返します。保全失敗時にも通知し、preservationErrorと未確定資源を保持します。通知だけで保存成功とはせず、確定済みstopの成功を遅れた例外で覆しません。通知のない期限切れは従来のSTOP_TIMEOUTです。各期限値とwireは変更しません。

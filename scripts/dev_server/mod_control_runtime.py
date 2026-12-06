@@ -112,19 +112,60 @@ def process_identity(native, adapter, pid):
     return value
 
 
-def _closed_writers(connection, instance, run):
-    """同runの全writerについて、耐久closeと実proxy/child退出証拠を列挙する。"""
-    values = connection.execute("SELECT * FROM writer_sessions WHERE instance=? AND run=?", (instance, run)).fetchall()
+def _closed_writers(connection, instance, run, proxies):
+    """同runの正規closeを照合し、実proxy/childだけを死亡必須集合へ含める。"""
+    row = connection.execute("SELECT * FROM instances WHERE id=?", (instance,)).fetchone()
+    recorded = connection.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
+    require(row is not None and recorded is not None and row["run_id"] == run
+            and recorded["instance"] == instance and recorded["generation"] == row["generation"],
+            "PROCESS_UNVERIFIED", "終了writerのrun束縛が一致しません")
+    run_record = json.loads(recorded["record"])
+    values = connection.execute("SELECT * FROM writer_sessions WHERE run=?", (run,)).fetchall()
+    require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND reference LIKE 'writer-call:%'", (instance,)).fetchone(),
+            "WRITER_PENDING", "writer callが残っています")
     writers = []
     for value in values:
+        require(all(value[key] == expected for key, expected in (
+            ("instance", instance), ("lease", row["lease"]), ("epoch", row["epoch"]), ("generation", row["generation"]),
+            ("nonce", run_record["nonce"]))), "PROOF_REQUIRED", "終了writerの貸出・世代が一致しません")
+        require(value["resource_kind"] in {"LOGICAL", "DATABASE_PROXY"},
+                "PROOF_REQUIRED", "writer資源種別が不明です")
         require(value["status"] == "CLOSED" and not value["pending"], "WRITER_PENDING", "未終了writerが残っています")
         require(not connection.execute("SELECT 1 FROM writer_operations WHERE session=? AND status!='COMPLETED'", (value["id"],)).fetchone(),
                 "WRITER_PENDING", "元writer要求が未完了です")
-        closes = connection.execute("SELECT response FROM writer_operations WHERE session=? AND command='writer-close' AND status='COMPLETED'", (value["id"],)).fetchall()
+        opens = connection.execute("SELECT * FROM writer_operations WHERE session=? AND command='writer-open' AND status='COMPLETED'", (value["id"],)).fetchall()
+        require(len(opens) == 1, "PROOF_REQUIRED", "正規openの完成記録が一意ではありません")
+        opened = json.loads(opens[0]["response"])
+        proof = opened.get("openProof")
+        require(type(proof) is dict and set(proof) == {"cwd", "identitySha256"}
+                and opened == {"sessionId": value["id"], "closed": False, "openProof": proof},
+                "PROOF_REQUIRED", "正規openの完成記録が一致しません")
+        identity = json.loads(value["identity"])
+        require(identity.get("pid") == value["pid"] and type(identity.get("startMillis")) is int
+                and type(identity.get("cwd")) is str and digest(canonical(identity)) == proof["identitySha256"],
+                "PROOF_REQUIRED", "正規openの本人記録が一致しません")
+        binding = dict(instanceId=instance, leaseId=value["lease"], epoch=value["epoch"],
+                       expectedGeneration=value["generation"], sessionId=value["id"], runId=run, nonce=value["nonce"])
+        original_open = dict(binding, pid=value["pid"], startMillis=identity["startMillis"], cwd=proof["cwd"])
+        require(opens[0]["fingerprint"] == digest(canonical({"command": "writer-open", "payload": original_open})),
+                "PROOF_REQUIRED", "元openの要求と本人・束縛が一致しません")
+        closes = connection.execute("SELECT * FROM writer_operations WHERE session=? AND command='writer-close' AND status='COMPLETED'", (value["id"],)).fetchall()
         require(len(closes) == 1, "PROOF_REQUIRED", "writer終了の耐久記録が一意ではありません")
-        closed = json.loads(closes[0][0])
+        payload = dict(binding, drained=True, disconnected=True)
+        require(closes[0]["fingerprint"] == digest(canonical({"command": "writer-close", "payload": payload})),
+                "PROOF_REQUIRED", "正規closeの要求が一致しません")
+        closed = json.loads(closes[0]["response"])
+        require(closed.get("sessionId") == value["id"] and closed.get("closed") is True,
+                "PROOF_REQUIRED", "正規closeの応答が一致しません")
+        if value["resource_kind"] == "LOGICAL":
+            require(closed == {"sessionId": value["id"], "closed": True} and value["id"] not in proxies
+                    and not any("proxyStatus" in json.loads(op["response"]) for op in connection.execute(
+                        "SELECT response FROM writer_operations WHERE session=?", (value["id"],))),
+                    "PROOF_REQUIRED", "論理接続と実proxyの記録が矛盾しています")
+            continue
         require(closed.get("proxyExited") is True and closed.get("proxyChildrenExited") is True
-                and type(closed.get("proxyIdentity")) is dict, "PROOF_REQUIRED", "proxy/childの実exit証拠がありません")
+                and type(closed.get("proxyIdentity")) is dict and value["id"] not in proxies,
+                "PROOF_REQUIRED", "proxy/childの実exit証拠がありません")
         wire._identity(closed["proxyIdentity"])
         writers.append({"identity": closed["proxyIdentity"], "state": "CLOSED", "children": []})
     return writers
@@ -684,6 +725,8 @@ class ManagedRuntime:
                     connection.execute("UPDATE instances SET state='RECOVERY_REQUIRED' WHERE id=?", (instance,))
             except BaseException as preserve_error:
                 session["preservationError"] = preserve_error
+            finally:
+                session["done"].set()
 
     def save_evidence(self, connection, instance, session, deadline):
         """認証済保存原文と同stop予約をtx内で再照合し、hash参照と元予約本文を返す。
@@ -795,6 +838,7 @@ class ManagedRuntime:
 
     def _drain(self, instance, session, deadline):
         while True:
+            require(session["error"] is None, "CONTROL_UNKNOWN", "元停止制御が不明です")
             with self.runtime._transaction(instance, read_only=True) as connection:
                 row = self.registry._instance(connection, instance)
                 require(row["run_id"] == session["run"], "STALE_RUN", "drain中にrunが変更されました")
@@ -830,7 +874,5 @@ class ManagedRuntime:
         require(row["run_id"] == session["run"] and row["state"] == "STOPPING" and row["pending"]
                 and gate["gate"] == "BLOCKED" and not row["writers"] and not row["children"],
                 "WRITER_PENDING", "同runの閉門・全writer/child終了が未確認です")
-        require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND reference LIKE 'writer-call:%'", (instance,)).fetchone(),
-                "WRITER_PENDING", "writer callが残っています")
-        writers = _closed_writers(connection, instance, session["run"])
+        writers = _closed_writers(connection, instance, session["run"], self.registry.writer.database_proxies)
         return row, gate, writers

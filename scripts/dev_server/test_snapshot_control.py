@@ -296,9 +296,9 @@ class SnapshotTests(unittest.TestCase):
         row = self.state()
         run = self.registry.runtime._load_run(row)
         with self.registry.transaction() as connection:
-            connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                                ("unknown-session", row["id"], row["lease"], row["epoch"], row["generation"], row["run_id"],
-                                run["nonce"], 99999, "{}", "UNKNOWN", 1))
+                                run["nonce"], 99999, "{}", "UNKNOWN", 1, "LOGICAL"))
             connection.execute("UPDATE instances SET writers=1 WHERE id=?", (row["id"],))
         self.assert_code("PROOF_REQUIRED", self.create)
         with self.registry.transaction(read_only=True) as connection:

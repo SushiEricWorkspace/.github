@@ -179,7 +179,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         f.channel.send_frame.side_effect = lambda raw, deadline: len(raw)
         self.managed._serve('slot-a', self.session)
         self.assertIsInstance(self.session['error'], RegistryError)
-        self.assertFalse(self.session['done'].is_set())
+        self.assertTrue(self.session['done'].is_set())
         f.channel.send_frame.assert_not_called()
         self.assertEqual('BLOCKED', f.gate()['gate'])
         self.assertEqual('UNKNOWN', f.db.execute('SELECT status FROM writer_sessions').fetchone()[0])
@@ -224,6 +224,8 @@ class ManagedRuntimeTests(unittest.TestCase):
         def exited(deadline):
             self.assertEqual('COMPLETED', f.db.execute("SELECT status FROM writer_operations WHERE id='io-a'").fetchone()[0])
             self.assertIn('REJECTED', f.db.execute("SELECT response FROM writer_operations WHERE id='io-a'").fetchone()[0])
+            proxy.data_identity = actor
+            proxy.exited = True
             trace.append('external-writers-closed')
             return dict(proxyExited=True, proxyChildrenExited=True, proxyIdentity=actor)
 
@@ -266,7 +268,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         with patch('dev_server.writer_control.plain_path'):
             self.managed._serve('slot-a', self.session)
         self.assertIsInstance(self.session['error'], TimeoutError)
-        self.assertFalse(self.session['done'].is_set())
+        self.assertTrue(self.session['done'].is_set())
         f.channel.send_frame.assert_not_called()
         self.assertNotEqual('CLOSED', f.db.execute('SELECT status FROM writer_sessions').fetchone()[0])
         self.assertEqual('BLOCKED', f.gate()['gate'])
@@ -280,7 +282,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         f.runtime._direct_stop = Mock()
         self.managed._serve('slot-a', self.session)
         self.assertIsInstance(self.session['error'], TimeoutError)
-        self.assertFalse(self.session['done'].is_set())
+        self.assertTrue(self.session['done'].is_set())
         f.endpoint.close.assert_not_called()
         f.runtime._direct_stop.assert_not_called()
         self.assertEqual('RECOVERY_REQUIRED', f.row()['state'])
@@ -313,7 +315,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         self.assertEqual(['BLOCKED'], sent)
         self.assertNotIn('idle', f.channel.receive_frame.call_args.kwargs)
         self.assertIsInstance(self.session['error'], TimeoutError)
-        self.assertFalse(self.session['done'].is_set())
+        self.assertTrue(self.session['done'].is_set())
         self.assertEqual('BLOCKED', f.gate()['gate'])
         with f.transaction(read_only=True) as connection:
             saved = operations.readback(connection, 'slot-a', self.stop_frames()[0])
@@ -407,7 +409,7 @@ class ManagedRuntimeTests(unittest.TestCase):
         self.managed._serve('slot-a', self.session)
         self.assertEqual(['BLOCKED'], sent)
         self.assertIsInstance(self.session['error'], RegistryError)
-        self.assertFalse(self.session['done'].is_set())
+        self.assertTrue(self.session['done'].is_set())
 
     def test_direct_reservation_between_public_preflight_and_registration_joins(self):
         f = self.running()

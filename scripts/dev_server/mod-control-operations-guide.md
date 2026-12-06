@@ -62,7 +62,7 @@ Data129のrequireManagementはleaseId/generationにUUID.fromStringを要求す�
 Data管理runへ使う場合は新しい貸出/UUID世代または許可された明示再作成が必要です。
 既root・Data state・旧receiptへの自動移行、手編集、再baselineは行いません。
 
-原bytes保存入口の6列とwire2形式は維持します。Registry schemaVersion/INITIALIZED markerはfresh v5とし、旧v4を拒否・保全して自動移行しません。
+原bytes保存入口の6列とwire2形式は維持します。Registry schemaVersion/INITIALIZED markerはfresh v6とし、旧v5以前を拒否・保全して自動移行しません。
 v5はrun限定の受付門/revisionをprivate startupへ結束します。実起動・承認供給元・native全台帳/全保存/復旧の結合は未完です。[private startup](mod-control-guide.md#p-private-startupとrun受付門先行接続)を参照してください。
 
 ## 局所検証

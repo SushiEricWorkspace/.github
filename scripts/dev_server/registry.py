@@ -74,7 +74,7 @@ CREATE TABLE endpoint_reservations(
 CREATE TABLE writer_sessions(
  id TEXT PRIMARY KEY, instance TEXT NOT NULL, lease TEXT NOT NULL, epoch INTEGER NOT NULL,
  generation TEXT NOT NULL, run TEXT NOT NULL, nonce TEXT NOT NULL, pid INTEGER NOT NULL,
- identity TEXT NOT NULL, status TEXT NOT NULL, pending INTEGER NOT NULL);
+ identity TEXT NOT NULL, status TEXT NOT NULL, pending INTEGER NOT NULL, resource_kind TEXT NOT NULL);
 CREATE TABLE writer_operations(
  id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, session TEXT NOT NULL, command TEXT NOT NULL,
  status TEXT NOT NULL, response TEXT NOT NULL);
@@ -138,7 +138,7 @@ def initialize(inventory: dict, *, operation_id: str, dry_run: bool = False) -> 
         connection.execute("PRAGMA synchronous=FULL")
         connection.executescript(SCHEMA)
         with connection:
-            connection.execute("INSERT INTO meta VALUES ('schemaVersion','5')")
+            connection.execute("INSERT INTO meta VALUES ('schemaVersion','6')")
             connection.execute("INSERT INTO meta VALUES ('initOperation',?)", (operation_id,))
             digest = hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
             connection.execute("INSERT INTO meta VALUES ('inventoryHash',?)", (digest,))
@@ -150,7 +150,7 @@ def initialize(inventory: dict, *, operation_id: str, dry_run: bool = False) -> 
         connection.close()
     make_private(database)
     marker = root / "manager" / "INITIALIZED"
-    marker.write_text("registry-v5\n", encoding="utf-8")
+    marker.write_text("registry-v6\n", encoding="utf-8")
     make_private(marker)
     return {"initialized": True, "instances": [row["instanceId"] for row in inventory["instances"]]}
 
@@ -171,15 +171,15 @@ class Registry:
             require_private(directory, directory=True)
         for name in ("inventory.json", "registry.sqlite", "INITIALIZED"):
             require_private(root / "manager" / name)
-        require((root / "manager" / "INITIALIZED").read_text(encoding="utf-8") == "registry-v5\n",
-                "RECOVERY_REQUIRED", "初期化が完了していません")
+        require((root / "manager" / "INITIALIZED").read_text(encoding="utf-8") == "registry-v6\n",
+                "RECOVERY_REQUIRED", "Registry v6専用です。旧形式は自動移行しません")
         self.inventory = json.loads((root / "manager" / "inventory.json").read_text(encoding="utf-8"))
         validate("inventory", self.inventory)
         require(Path(self.inventory["managementRoot"]) == root, "RECOVERY_REQUIRED", "inventoryの管理rootが一致しません")
         with self.transaction(read_only=True) as connection:
             meta = dict(connection.execute("SELECT key,value FROM meta"))
             digest = hashlib.sha256(json.dumps(self.inventory, sort_keys=True).encode()).hexdigest()
-            require(meta.get("schemaVersion") == "5" and meta.get("inventoryHash") == digest,
+            require(meta.get("schemaVersion") == "6" and meta.get("inventoryHash") == digest,
                     "RECOVERY_REQUIRED", "Registryとinventoryが一致しません")
             actual_ids = {row[0] for row in connection.execute("SELECT id FROM instances")}
             declared_ids = {row["instanceId"] for row in self.inventory["instances"]}

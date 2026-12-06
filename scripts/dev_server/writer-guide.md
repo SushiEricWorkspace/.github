@@ -97,7 +97,7 @@ supervisor再起動時には枠をRECOVERY_REQUIREDにし、復旧機能が接�
 statusのwriters/writerSessionsは登録正本です。runtimeStopProofとwriter不在の両方が揃ったときだけcleanEligibleを返します。
 これはsnapshot作成へ進める候補判定です。snapshotCleanはsnapshot作成の全検証が成功した後だけtrueになります。
 同一OSユーザーの非協調的な直接編集、登録外writer、FS停電耐久性の証明は含みません。
-Registry DB/INITIALIZEDはversion=5です。旧version=4も拒否・保全し、自動移行しません。旧開発DBは拒否・保全し、移行や既存rootの上書きは行いません。
+Registry DB/INITIALIZEDはversion=6です。旧version=5以前も拒否・保全し、自動移行しません。旧開発DBは拒否・保全し、移行や既存rootの上書きは行いません。
 試験には新しい空rootを用意してください。
 
 ## 自動検証
@@ -111,3 +111,13 @@ python3.12 -B -m unittest discover -s scripts -p 'test_*.py' -v
 Windowsでの成功をmacOS native・JavaFX実画面の成功として扱いません。
 
 実Modと開発用ManagerのOS・方向別の結果は[統合検証記録](../../../SushiEricServerMod/docs/core/manager-integration-results-guide.md)を参照してください。
+
+### 起動中接続の資源種別と終了証明
+
+RUNNINGのwriter_sessions.resource_kindは、正規openと同じtransactionでLOGICALを記録します。database要求のPENDING・予約を受理するtransactionで、proxy生成前にDATABASE_PROXYへ昇格します。失敗・UNKNOWN・closeでも降格せず、種別欠落や未知値は拒否します。メモリやdirectoryの不在からLOGICALを推定しません。
+
+LOGICALは同instance/lease/epoch/run/世代/nonce、検証済みopen本人、一意な正規open/close、close fingerprint、CLOSED/pending0、未完了操作・予約不在を照合して終了とします。Manager自体のprocess終了や架空のproxy exitは要求しません。DATABASE_PROXYは従来どおり実proxy・全childの終了が必要です。実本人とexit証明の照合後にcloseを耐久化し、履歴を残したままCompletionの物理本人集合を作ります。
+
+Registryはv6専用です。旧v5以前は補完・自動移行せず、旧Pとrootを保全し、新版の受入には新規rootを用います。inventory/wireのversionやゲームデータ形式は変更しません。offline-pgの別session・H終端・閉門条件も変更しません。
+
+正規openの完了記録には、内部openProofとして元cwd表記と検証済みnative identityのSHA-256を同じtransactionで保存します。終了時は保存identityの全体hashを照合し、元cwdと同binding・pid・startMillisからopen要求を復元して元fingerprintと照合します。cwdの正規同値表記はopen時の検査に従い、終了時に再解決したり現在のManager生存を要求したりしません。openProofは内部記録専用で、初回応答・読戻しのwireには含めません。

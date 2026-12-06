@@ -88,6 +88,8 @@ class WriterControl:
         elif row["state"] == "STOPPING":
             require(session["status"] in {"OPEN", "UNKNOWN", "CLOSING"},
                     "STALE_WRITER", "終了済みsessionへ停止中の処理を再適用しません")
+        require(session["resource_kind"] in {"LOGICAL", "DATABASE_PROXY"},
+                "PROOF_REQUIRED", "writer資源種別が不明です")
         return row, session
 
     def execute(self, command, payload, *, operation_id, dry_run=False):
@@ -168,7 +170,10 @@ class WriterControl:
                     completed_close=(operation_id, fingerprint) if command == "writer-close" else None)
                 require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND reference LIKE 'writer-call:%'",
                                                (row["id"],)).fetchone(), "WRITER_PENDING", "writer callが実行中です")
-            return dict(json.loads(cached["response"]), replayed=True, dryRun=dry_run)
+            response = json.loads(cached["response"])
+            if command == "writer-open":
+                response = {key: response[key] for key in ("sessionId", "closed")}
+            return dict(response, replayed=True, dryRun=dry_run)
         if command != "writer-close":
             self.registry.runtime._running(row)
         if command == "writer-check":
@@ -196,15 +201,18 @@ class WriterControl:
             else:
                 row, session = self._session(connection, payload, closing=command == "writer-close")
                 require(session["status"] == "OPEN" and not session["pending"], "WRITER_PENDING", "保存操作が未完了です")
+                if command == "writer-close":
+                    require(session["resource_kind"] == "LOGICAL",
+                            "WRITER_PENDING", "接続の資源種別が変更されました")
             if command != "writer-close":
                 _require_open(connection, row, revision=expected_revision)
             _touch(connection, row)
             connection.execute("INSERT INTO writer_operations VALUES (?,?,?,?,?,?)",
                                (operation_id, fingerprint, payload["sessionId"], command, "PENDING", "{}"))
             if command == "writer-open":
-                connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                                    (payload["sessionId"], row["id"], row["lease"], row["epoch"], row["generation"],
-                                    row["run_id"], payload["nonce"], payload["pid"], json.dumps(identity), "OPEN", 0))
+                                    row["run_id"], payload["nonce"], payload["pid"], json.dumps(identity), "OPEN", 0, "LOGICAL"))
                 connection.execute("UPDATE instances SET writers=writers+1,clean_proof=NULL WHERE id=?", (row["id"],))
             elif command == "writer-io":
                 self._claim(connection, row, payload, operation_id, fingerprint)
@@ -215,8 +223,9 @@ class WriterControl:
                 connection.execute("UPDATE instances SET writers=writers-1 WHERE id=?", (row["id"],))
             if command != "writer-io":
                 response = {"sessionId": payload["sessionId"], "closed": command == "writer-close"}
+                recorded = dict(response, openProof={"cwd": payload["cwd"], "identitySha256": digest(canonical(identity))}) if command == "writer-open" else response
                 connection.execute("UPDATE writer_operations SET status='COMPLETED',response=? WHERE id=?",
-                                   (json.dumps(response), operation_id))
+                                   (json.dumps(recorded), operation_id))
                 return response
         claimed = True
         try:
@@ -309,10 +318,14 @@ class WriterControl:
 
     def _has_database(self, payload, *, completed_close=None):
         with self.registry.runtime._transaction(payload["instanceId"], read_only=True) as connection:
-            row, _ = self._session(connection, payload, closing=True, completed_close=completed_close)
+            row, session = self._session(connection, payload, closing=True, completed_close=completed_close)
         path = self._database_path(row, payload['sessionId'])
         plain_path(path)
-        return payload['sessionId'] in self.database_proxies or path.exists()
+        if session["resource_kind"] == "LOGICAL":
+            require(payload["sessionId"] not in self.database_proxies and not path.exists(),
+                    "PROOF_REQUIRED", "論理接続と実proxyの記録が矛盾しています")
+            return False
+        return True
 
     def _database_verify(self, binding):
         with self.registry.runtime._transaction(binding["instanceId"], read_only=True) as connection:
@@ -351,6 +364,9 @@ class WriterControl:
             for table in ('operations', 'runtime_operations', 'reference_operations', 'snapshot_operations', 'writer_operations'):
                 require(not connection.execute(f'SELECT 1 FROM {table} WHERE id=?', (operation_id,)).fetchone(),
                         'OPERATION_CONFLICT', 'operationIdが受付中に使用されました')
+            if command == "writer-close":
+                require(session["resource_kind"] == "DATABASE_PROXY",
+                        "PROOF_REQUIRED", "実proxyのcloseではありません")
             if command != 'writer-close':
                 require(type(revision) is int, 'STALE_OPERATION', '元の受付revisionが必要です')
                 _require_open(connection, row, revision=revision)
@@ -358,7 +374,7 @@ class WriterControl:
             connection.execute('INSERT INTO writer_operations VALUES (?,?,?,?,?,?)',
                                (operation_id, fingerprint, payload['sessionId'], command, 'PENDING', '{}'))
             self._claim(connection, row, payload, operation_id, fingerprint)
-            connection.execute('UPDATE writer_sessions SET pending=1,status=? WHERE id=?',
+            connection.execute('UPDATE writer_sessions SET pending=1,status=?,resource_kind=\'DATABASE_PROXY\' WHERE id=?',
                                ('CLOSING' if command == 'writer-close' else 'OPEN', payload['sessionId']))
         return row
 
@@ -385,6 +401,13 @@ class WriterControl:
         if status == 'REJECTED':
             metadata.update(rejectedBeforeEffect=True, code='DB_CONTEXT_REJECTED' if phase == 'bootstrap' else 'DB_REQUEST_REJECTED')
         if closing:
+            if self.registry.runtime.managed is not None:
+                proxy = self.database_proxies.get(payload["sessionId"])
+                require(proxy is not None and proxy.exited is True
+                        and exit_proof.get("proxyExited") is True and exit_proof.get("proxyChildrenExited") is True
+                        and type(exit_proof.get("proxyIdentity")) is dict
+                        and proxy.data_identity == exit_proof["proxyIdentity"],
+                        "PROOF_REQUIRED", "所有proxy本人の実exit証拠が一致しません")
             metadata.update(closed=True, **exit_proof)
         with self.registry.runtime._transaction(payload["instanceId"]) as connection:
             row, session = self._session(connection, payload, closing=True)
@@ -517,6 +540,9 @@ class WriterControl:
             require(session['status'] in {'OPEN', 'UNKNOWN', 'CLOSING'} and (cached is not None or session['status'] == 'OPEN'),
                     'STALE_WRITER', 'DB writerは終了済みです')
             proxy = self.database_proxies.get(payload['sessionId'])
+            require(session["resource_kind"] == "DATABASE_PROXY"
+                    or cached is None and (proxy is None or not proxy.started),
+                    "PROOF_REQUIRED", "論理接続とdatabase受付記録が矛盾しています")
             if cached and cached['status'] == 'COMPLETED':
                 response = None
                 if not dry_run and proxy and proxy.request_bytes and json.loads(proxy.request_bytes)['operationId'] == operation_id:
@@ -547,6 +573,8 @@ class WriterControl:
             bundle = self.registry.runtime._active_generation(row) / 'runtime'
             previous_proxy = proxy
             if proxy is None:
+                require(session["resource_kind"] == "LOGICAL",
+                        "WRITER_PENDING", "失われたproxy本人を再生成しません")
                 try:
                     proxy_command(bundle)
                 except (ContractError, OSError, ValueError):
