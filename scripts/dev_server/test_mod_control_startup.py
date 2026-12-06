@@ -166,11 +166,20 @@ class StartupTests(unittest.TestCase):
         return self.runtime._managed_startup(self.token, transport=self.transport, **dict(self.inputs, **changes))
 
     def writer_session(self, *, pending=0, status="OPEN"):
-        self.db.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("session-a", "slot-a", self.token["leaseId"],
-            self.token["epoch"], self.token["expectedGeneration"], self.run["runId"], self.run["nonce"], 123, '{}', status, pending))
+        payload = dict(self.token, sessionId="session-a", runId=self.run["runId"], nonce=self.run["nonce"],
+                       pid=123, startMillis=1234, cwd="/fixture/manager")
+        identity = dict(pid=123, startMillis=1234, cwd="/fixture/manager")
+        fingerprint = runtime_module.digest(runtime_module.canonical({"command": "writer-open", "payload": payload}))
+        self.db.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", ("session-a", "slot-a", self.token["leaseId"],
+            self.token["epoch"], self.token["expectedGeneration"], self.run["runId"], self.run["nonce"], 123,
+            json.dumps(identity), status, pending, "LOGICAL"))
+        self.db.execute("INSERT INTO writer_operations VALUES (?,?,?,?,?,?)",
+            ("open-a", fingerprint, "session-a", "writer-open", "COMPLETED",
+             json.dumps(dict(sessionId="session-a", closed=False,
+                             openProof=dict(cwd=payload["cwd"], identitySha256=runtime_module.digest(runtime_module.canonical(identity)))))))
         self.db.execute("UPDATE instances SET writers=1 WHERE id='slot-a'")
         self.db.commit()
-        return dict(self.token, sessionId="session-a", runId=self.run["runId"], nonce=self.run["nonce"])
+        return {key: value for key, value in payload.items() if key not in {"pid", "startMillis", "cwd"}}
 
     def stop(self):
         return self.runtime._reserve_managed_stop(dict(self.token, timeoutSeconds=10), operation_id="stop-a", revision=self.gate()["revision"])
@@ -335,6 +344,7 @@ class StartupTests(unittest.TestCase):
 
     def test_database_close_after_stop_finishes_only_same_accepted_session(self):
         self.start(); payload = self.writer_session()
+        self.db.execute("UPDATE writer_sessions SET resource_kind='DATABASE_PROXY'"); self.db.commit()
         self.stop()
         self.writer._database_accept(payload, 'close-a', 'hash-a', 'writer-close')
         response = {'status':'CLOSED','operationId':'close-a','requestHash':'hash-a'}
@@ -419,7 +429,7 @@ class StartupTests(unittest.TestCase):
 
     def test_accepted_io_finishes_and_session_closes_after_stop_reservation(self):
         self.start(); payload = self.writer_session()
-        self.writer.process_adapter.identity.return_value = {}
+        self.writer.process_adapter.identity.return_value = dict(pid=123,startMillis=1234,cwd='/fixture/manager')
         self.runtime._running = Mock()
         self.writer._preflight = Mock()
         def effect(row, request, operation):
@@ -619,7 +629,7 @@ class StartupTests(unittest.TestCase):
 
     def test_non_database_close_readback_after_stopping_has_no_new_effect(self):
         self.start(); payload = self.writer_session(); self.stop()
-        self.writer.process_adapter.identity.return_value = {}
+        self.writer.process_adapter.identity.return_value = dict(pid=123,startMillis=1234,cwd='/fixture/manager')
         path = Mock(); path.exists.return_value = False
         self.writer._database_path = Mock(return_value=path)
         close = dict(payload, drained=True, disconnected=True)
@@ -636,14 +646,15 @@ class StartupTests(unittest.TestCase):
         self.assertEqual('CLOSED', self.db.execute('SELECT status FROM writer_sessions').fetchone()[0])
 
     def test_database_close_readback_after_stopping_has_no_new_effect(self):
-        self.start(); payload = self.writer_session(); self.stop()
+        self.start(); payload = self.writer_session()
+        self.db.execute("UPDATE writer_sessions SET resource_kind='DATABASE_PROXY'"); self.db.commit(); self.stop()
         close = dict(payload, drained=True, disconnected=True)
         fingerprint = runtime_module.digest(runtime_module.canonical({'command':'writer-close','payload':close}))
         accepted = self.writer._database_accept(payload, 'close-a', fingerprint, 'writer-close')
         self.writer._database_record(payload, {'status':'CLOSED','operationId':'close-a','requestHash':fingerprint},
             phase='close', exit_proof={'knownExited':True})
         self.writer._release_call(accepted, payload, 'close-a', fingerprint)
-        self.writer.process_adapter.identity.return_value = {}
+        self.writer.process_adapter.identity.return_value = dict(pid=123,startMillis=1234,cwd='/fixture/manager')
         path = Mock(); path.exists.return_value = True
         self.writer._database_path = Mock(return_value=path)
         with patch('dev_server.writer_control.plain_path'):
@@ -674,7 +685,8 @@ class StartupTests(unittest.TestCase):
 
     def test_public_execute_finishes_claim_then_stop_close_and_database_readback(self):
         self.start(); payload = self.writer_session()
-        self.writer.process_adapter.identity.return_value = {}
+        self.db.execute("UPDATE writer_sessions SET resource_kind='DATABASE_PROXY'"); self.db.commit()
+        self.writer.process_adapter.identity.return_value = dict(pid=123,startMillis=1234,cwd='/fixture/manager')
         self.runtime._running = Mock()
         self.writer._preflight = Mock()
         def io(*args):
@@ -691,6 +703,8 @@ class StartupTests(unittest.TestCase):
             return {'status':'CLOSED','operationId':request['operationId'],'requestHash':request['requestHash']}
         proxy.begin.side_effect = begin
         proxy.finish_exit.return_value = {'knownExited': True}
+        self.db.execute("UPDATE writer_sessions SET resource_kind='DATABASE_PROXY'")
+        self.db.commit()
         self.writer.database_proxies['session-a'] = proxy
         path = Mock(); path.exists.return_value = True
         self.writer._database_path = Mock(return_value=path)
@@ -725,7 +739,7 @@ class StartupTests(unittest.TestCase):
 
     def pending_database(self, *, bootstrap=False, held=False):
         self.start(); payload = self.writer_session()
-        self.writer.process_adapter.identity.return_value = {}
+        self.writer.process_adapter.identity.return_value = dict(pid=123,startMillis=1234,cwd='/fixture/manager')
         self.runtime._running = Mock()
         self.runtime._active_generation = Mock(return_value=Path('fixture-generation'))
         proxy = Mock(); proxy.started = proxy.bound = True; proxy.exited = False
@@ -743,6 +757,8 @@ class StartupTests(unittest.TestCase):
             proxy.request_bytes = proxy.response_bytes = None
         proxy.acknowledge.side_effect = ack
         proxy.finish_exit.return_value = {'knownExited':True}
+        self.db.execute("UPDATE writer_sessions SET resource_kind='DATABASE_PROXY'")
+        self.db.commit()
         self.writer.database_proxies['session-a'] = proxy
         path = Mock(); path.exists.return_value = True
         self.writer._database_path = Mock(return_value=path)

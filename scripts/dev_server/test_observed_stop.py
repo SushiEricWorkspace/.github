@@ -169,8 +169,8 @@ class ObservedStopTests(unittest.TestCase):
 
     def test_writer_and_pending_writer_are_not_closed_by_observation(self):
         with self.registry.transaction() as connection:
-            connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("writer", "persistent-01", self.fixture.token["leaseId"], 1,
-                self.run["generationId"], self.run["runId"], self.run["nonce"], 123, "{}", "OPEN", 0))
+            connection.execute("INSERT INTO writer_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", ("writer", "persistent-01", self.fixture.token["leaseId"], 1,
+                self.run["generationId"], self.run["runId"], self.run["nonce"], 123, "{}", "OPEN", 0, "LOGICAL"))
             connection.execute("UPDATE instances SET writers=1 WHERE id='persistent-01'")
         self.assert_rejected_unchanged("PROOF_REQUIRED")
         with self.registry.transaction() as connection:

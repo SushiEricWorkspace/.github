@@ -13,6 +13,7 @@ class ProxyPeer:
     def __init__(self, bundle, diagnostics, binding, *, verify, process_adapter, control_identity=None):
         self.diagnostics = diagnostics
         self.verify = verify
+        self.data_identity = dict(hostHash='1' * 64, bootId='2' * 32, pid=321, startId='proxy-fixture')
         self.started = self.bound = self.exited = False
         self.request_bytes = self.response_bytes = None
         self.frames = []
@@ -88,7 +89,7 @@ class ProxyPeer:
             raise TimeoutError('fixture native child still present')
         assert json.loads(self.response_bytes)['status'] in {'CLOSED', 'UNBOUND_CLOSED'}
         self.exited = True
-        return {'proxyExited': True, 'proxyChildrenExited': True}
+        return {'proxyExited': True, 'proxyChildrenExited': True, 'proxyIdentity': self.data_identity}
 
 
 class WriterDatabaseTests(unittest.TestCase):

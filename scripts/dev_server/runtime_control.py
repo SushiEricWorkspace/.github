@@ -821,15 +821,16 @@ class RuntimeControl:
             deadline = min(deadline, session.get("stop_deadline", deadline))
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop待機前に期限を超過しました")
             self.managed.drain(row["id"], session, deadline)
+            require(session["error"] is None, "CONTROL_UNKNOWN", "元停止制御が不明です")
             deadline = min(deadline, session.get("stop_deadline", deadline))
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop drain後に期限を超過しました")
             if not session["stop"].is_set():
                 expected = self._rcon_stop(run, generation, process, max(0.001, deadline - time.monotonic()), expected=expected)
             completed = session["done"].wait(max(0, deadline - time.monotonic()))
+            require(session["error"] is None, "CONTROL_UNKNOWN", "元停止制御が不明です")
             deadline = min(deadline, session.get("stop_deadline", deadline))
             require(time.monotonic() < deadline, "STOP_TIMEOUT", "stop保存待機中に期限を超過しました")
             require(completed, "CONTROL_UNKNOWN", "MのRequested/COMPLETION/closeが未完了です")
-            require(session["error"] is None, "CONTROL_UNKNOWN", "元停止制御が不明です")
             remaining = max(0.001, deadline - time.monotonic())
         else:
             expected = self._rcon_stop(run, generation, process, payload["timeoutSeconds"], expected=expected)

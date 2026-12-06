@@ -234,7 +234,7 @@ class SaveGameBindingRegistryTests(unittest.TestCase):
         self.case.join(session)
         self.assertIsInstance(session['error'], RegistryError)
         self.assertEqual('PROCESS_MISMATCH', session['error'].code)
-        self.assertFalse(session['done'].is_set())
+        self.assertTrue(session['done'].is_set())
         self.assertEqual('RECOVERY_REQUIRED', self.f.state()['state'])
         self.assertEqual(before, self.case.query('SELECT * FROM reservations ORDER BY operation,reference'))
         parent = self.case.query('SELECT * FROM runtime_operations WHERE id=?', (session['stop_operation'],))[0]
