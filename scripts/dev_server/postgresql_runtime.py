@@ -110,9 +110,9 @@ class PostgresqlRuntime:
                 and all(r["instance"] == token["instanceId"] and r["lease"] == token["leaseId"]
                         and r["epoch"] == token["epoch"] for r in held), "元のDB/generation予約が変更されました")
 
-    def _preparing(self, connection, token, old, operation, fingerprint, request, receipt):
-        row = self._row(connection, token, old)
-        require(row["state"] == "PREPARING" and row["pending"] == 1, "元prepareのstate/pendingが変更されました")
+    def _preparing(self, connection, token, old, operation, fingerprint, request, receipt, *, allow_recovery=False):
+        row = self._row(connection, token, old, allow_recovery=allow_recovery)
+        require(row["state"] == "PREPARING" and row["pending"] == old["pending"] + 1, "元prepareのstate/pendingが変更されました")
         item = connection.execute("SELECT * FROM runtime_operations WHERE id=?", (operation,)).fetchone()
         require(item is not None and item["command"] == "prepare" and item["instance"] == old["id"]
                 and item["fingerprint"] == fingerprint and item["status"] == "PENDING", "元prepare操作が変更されました")
@@ -123,15 +123,15 @@ class PostgresqlRuntime:
         current_request, current_receipt = self._allocation(request["operationId"])
         require(current_request == request and current_receipt == receipt, "元割当の要求/receiptがI/O中に変更されました")
 
-    def _row(self, connection, token, original=None):
+    def _row(self, connection, token, original=None, *, allow_recovery=False):
         row = dict(self.registry._instance(connection, token["instanceId"]))
-        self.registry._token(row, token)
+        self.registry._token(row, token, allow_recovery=allow_recovery)
         if original is not None:
             require(all(row[k] == original[k] for k in ("lease", "epoch", "generation", "run_id", "artifact")), "元の世代/貸出が変更されました")
         require(not row["writers"] and not row["children"], "writer/childが残っています")
         return row
 
-    def prepare(self, payload, operation, *, dry_run=False, initial_data=None, deadline=None):
+    def prepare(self, payload, operation, *, dry_run=False, initial_data=None, deadline=None, allow_recovery=False):
         """既存generationは上書きせず、S3のworld実体を移動せずに世代を完成させる。"""
         allocation = payload["allocationOperationId"]
         request, receipt = self._allocation(allocation)
@@ -142,8 +142,13 @@ class PostgresqlRuntime:
         active = generation.parent.parent / "active.json"
         plain_path(active)
         with self.registry.transaction(read_only=True) as connection:
-            old = self._row(connection, token)
-            require(old["state"] == "LEASED_STOPPED" and not old["pending"], "停止済み枠が必要です")
+            old = self._row(connection, token, allow_recovery=allow_recovery)
+            if allow_recovery:
+                require(request["purpose"] == "RESTORE_EMPTY" and old["generation"] is not None
+                        and old["state"] == "RECOVERY_REQUIRED" and old["pending"] in (0, 1),
+                        "異常枠復旧のprepareは既存世代のRESTORE_EMPTYだけです")
+            else:
+                require(old["state"] == "LEASED_STOPPED" and not old["pending"], "停止済み枠が必要です")
         replacing = old["generation"] is not None
         require(not replacing or request["purpose"] == "RESTORE_EMPTY", "既存世代の置換はRESTORE_EMPTYだけです")
         if replacing:
@@ -166,12 +171,12 @@ class PostgresqlRuntime:
                       payload=payload, old=old, allocationReceiptSha256=digest(canonical(receipt)))
         with self.registry.resource_use():
             with self.registry.transaction() as connection:
-                current = self._row(connection, token, old)
-                require(current["state"] == old["state"] and current["pending"] == 0,
+                current = self._row(connection, token, old, allow_recovery=allow_recovery)
+                require(current["state"] == old["state"] and current["pending"] == old["pending"],
                         "prepare予約前に停止状態が変わりました")
                 self._allocated(connection, request, receipt, generation_held=True)
                 connection.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)", (operation, fingerprint, "prepare", old["id"], "PENDING", json.dumps(intent)))
-                connection.execute("UPDATE instances SET pending=1,state='PREPARING' WHERE id=?", (old["id"],))
+                connection.execute("UPDATE instances SET pending=pending+1,state='PREPARING' WHERE id=?", (old["id"],))
             try:
                 storage.mkdir(journal)
                 storage.write(journal / "requested.json", canonical(intent))
@@ -231,14 +236,14 @@ class PostgresqlRuntime:
                 self._unchanged_allocation(request, receipt)
                 require((regular_bytes(active) if active.exists() else None) == old_active, "切替前に別activeが公開されました")
                 with self.registry.transaction() as connection:
-                    self._preparing(connection, token, old, operation, fingerprint, request, receipt)
+                    self._preparing(connection, token, old, operation, fingerprint, request, receipt, allow_recovery=allow_recovery)
                 self._deadline(deadline)
                 self.registry.generation._switch(root, operation, dict(version=1, generationId=payload["generationId"], artifactId=payload["artifactId"]))
                 self._capacity(request, receipt, deadline)
                 self._catalog(request, receipt, deadline)
                 self._unchanged_allocation(request, receipt)
                 with self.registry.transaction() as connection:
-                    self._preparing(connection, token, old, operation, fingerprint, request, receipt)
+                    self._preparing(connection, token, old, operation, fingerprint, request, receipt, allow_recovery=allow_recovery)
                     self._deadline(deadline)
                     connection.execute("UPDATE instances SET generation=?,artifact=?,generation_bound=1,state='READY',pending=0,run_id=NULL,runtime_proof=NULL,clean_proof=NULL WHERE id=?",
                                        (payload["generationId"], payload["artifactId"], old["id"]))

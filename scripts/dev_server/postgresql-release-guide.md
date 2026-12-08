@@ -7,13 +7,14 @@
 | 現在貸出 | 条件 |
 | --- | --- |
 | M起動予約なし | 従来の未起動契約。READY、または既存完成世代を借りた直後のLEASED_STOPPED。取得監査・現在epochの起動予約不在を確認する |
-| M起動歴あり | LEASED_STOPPED、generation_bound、run_id、実runtime_proofが必要。既存の正常停止証跡・hash・process/group終端を照合する |
+| M起動歴あり（現在世代で停止） | LEASED_STOPPED、generation_bound、run_id、実runtime_proofが必要。既存の正常停止証跡・hash・process/group終端を照合する |
+| M起動歴あり（旧世代から復元直後） | 完了済みPG restore/resetで新世代（RESTORE_EMPTY）へ交代した直後のREADY（run_idなし、generation_bound）。PG probeで正式保存点（phase.type != new_game）と、supersede済み旧世代runのBLOCKED・process/group終端を照合する |
 
-起動歴があるREADYを一般許可しない。全runの受付正本について、過去lease/epochまたは現在lease/epoch、世代、nonce、起動操作fingerprint、BLOCKEDを照合する。M/H/lookup/child・未解決操作・動的予約が残れば返却しない。期限切れやUNKNOWNを自動回復しない。
+起動歴があるNEW_GAME READYや一般READYは許可しない。全runの受付正本について、過去lease/epochまたは現在lease/epoch、世代、nonce、起動操作fingerprint、BLOCKEDを照合する。完了済みPG restore/reset journalで正式に世代交代（supersede）された旧世代の異常run（BLOCKEDとprocess/group終端は必須）・SUPERSEDEDな旧失敗start/stop・閉門終端済み旧Hは原本不変のまま保全通過させる。M/H/lookup/child・現在世代の未解決操作・動的予約が残れば返却しない。期限切れやUNKNOWNを自動回復しない。
 
 ## 永久DB予約と正式正常点
 
-pg-databaseという名前だけで予約を許可しない。割当操作がCOMPLETEDで、元receipt・journal・容量承認hash・instance/lease/epoch・クラスタ/DB・完成世代とCOMMITTED journalが対応することを確認する。正当な旧世代の保護予約も保持し、現在profileで旧DBへ接続・正常化しない。
+pg-databaseという名前だけで予約を許可しない。割当操作がCOMPLETEDで、元receipt・journal・容量承認hash・instance/lease/epoch・クラスタ/DB・完成世代とCOMMITTED journalが対応することを確認する。正当な旧世代の保護予約も保持し、現在profileで旧DBへ接続・正常化しない。この検証はreleaseに加えwriter-open/host-lookup・P再起動recoverでも共用し、複数世代の永久DB保護予約が共存する状態で新世代のH編集・復旧・返却を通す。
 
 現在世代には固定Hostの正式PG probeを実行し、settings/binding/revision/catalog・閉門/排他を検証する。M正常停止後はgame_saved/offline_edited/maintenance_completeが必要で、new_gameをM正常保存点へ読み替えない。未起動のnew_game返却は引き続き可能で、H編集開始の許可とは異なる。
 

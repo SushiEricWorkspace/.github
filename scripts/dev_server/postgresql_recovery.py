@@ -25,7 +25,7 @@ def recover(runtime, payload, operation, dry_run):
     lock = registry.writer.postgresql.locks[payload["instanceId"]]
     require(lock.acquire(blocking=False), "WRITER_PENDING", "元Hの照合/終了が進行中です")
     try:
-        def checked(connection, *, allocation=None, previous=None):
+        def checked(connection, *, reservations=None, previous=None):
             row = dict(registry._instance(connection, payload["instanceId"]))
             registry._token(row, payload, allow_expired=True, allow_recovery=True)
             require(row["state"] in {"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"}
@@ -34,14 +34,15 @@ def recover(runtime, payload, operation, dry_run):
                     "PROOF_REQUIRED", "完成PG世代と未終端資源不在が必要です")
             require(not connection.execute("SELECT 1 FROM writer_sessions WHERE instance=? AND (status!='CLOSED' OR pending!=0)",
                                            (row["id"],)).fetchone(), "PROOF_REQUIRED", "旧writerの未照合状態を保持します")
-            require(not connection.execute("SELECT 1 FROM runtime_operations WHERE instance=? AND status!='COMPLETED'",
-                                           (row["id"],)).fetchone(), "RECOVERY_REQUIRED", "未照合のruntime操作があります")
+            from .postgresql_release import verify_superseded_operations
+            verify_superseded_operations(registry, connection, row)
             require(not connection.execute("SELECT 1 FROM endpoint_reservations WHERE instance=? AND run!=?",
                                            (row["id"], row["run_id"] or "")).fetchone(),
                     "RECOVERY_REQUIRED", "元run以外のendpoint予約があります")
-            if allocation is not None:
-                require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND operation!=?",
-                                               (row["id"], allocation)).fetchone(),
+            if reservations is not None:
+                current_reservations = [dict(r) for r in connection.execute(
+                    "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+                require(current_reservations == reservations,
                         "RECOVERY_REQUIRED", "元割当以外の未照合予約があります")
             if previous is not None:
                 runtime._binding(row, previous)
@@ -61,7 +62,11 @@ def recover(runtime, payload, operation, dry_run):
         generation = runtime._active_generation(row)
         _, allocation = pg.settings(row, generation)
         with registry.transaction(read_only=True) as connection:
-            checked(connection, allocation=allocation["operationId"], previous=row)
+            checked(connection, previous=row)
+            held_reservations = [dict(r) for r in connection.execute(
+                "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+        from .postgresql_release import verify_database_reservations
+        verify_database_reservations(registry, pg, row, held_reservations, allocation["operationId"], conflict_code="RECOVERY_REQUIRED")
         if row["run_id"]:
             run = runtime._load_run(row)
             require(run.get("jvmAndChildrenExited") is True and run.get("runtimeSaveCompleted") is True
@@ -82,7 +87,7 @@ def recover(runtime, payload, operation, dry_run):
         if dry_run:
             return dict(dryRun=True, wouldExecute="recover-resume", instanceId=row["id"])
         with registry.transaction() as connection:
-            checked(connection, allocation=allocation["operationId"], previous=row)
+            checked(connection, reservations=held_reservations, previous=row)
             result = dict(instanceId=row["id"], generation=row["generation"], runId=row["run_id"], recovered=True, action="resume")
             connection.execute("UPDATE instances SET state=?,expires=? WHERE id=?",
                                ("LEASED_STOPPED" if row["run_id"] else "READY", registry.clock() + lifetime, row["id"]))

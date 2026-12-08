@@ -445,6 +445,129 @@ class RecoveryTests(writer_fixture.RegistryFixture, unittest.TestCase):
         self.assertEqual("RECOVERY_REQUIRED", denied["error"]["code"], denied)
         self.assertEqual(2, len(self.children))
 
+    def test_recover_and_start_guard_allow_retained_databases_and_superseded_ops(self):
+        from . import test_postgresql_release as release_fixture
+        from .build_inputs import digest
+        from .local_ipc import make_private
+        from . import storage
+        old_journal = release_fixture.ReleaseTests.retained_database(self)
+        old_gen = json.loads((old_journal / "request.json").read_bytes())["target"]["generation"]
+        restore_op = "pg-media-restore-recovery"
+        restore_payload = dict(self.token, expectedGeneration=old_gen, snapshotId="snap-1",
+                               artifactId=self.request["artifactId"], generationId=self.generation, acceptEula=True)
+        restore_fp = digest(canonical(dict(command="restore", payload=restore_payload)))
+        restore_result = dict(instanceId="persistent-01", generation=self.generation,
+                              artifactId=self.request["artifactId"], prepared=True, restored=True,
+                              snapshotId="snap-1", operationId=restore_op, supersededGeneration=old_gen)
+        restore_journal = self.root / "manager/operations" / ("generation-" + restore_op)
+        restore_journal.mkdir(parents=True)
+        make_private(restore_journal, directory=True)
+        storage.write(restore_journal / "requested.json", canonical(dict(
+            operationId=restore_op, fingerprint=restore_fp, command="restore", payload=restore_payload,
+            old=dict(id="persistent-01", generation=old_gen, lease=self.token["leaseId"], epoch=self.token["epoch"]),
+            postgresqlMediaRestore=True)))
+        storage.write(restore_journal / "completed.json", canonical(restore_result))
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (restore_op, restore_fp, "restore", "persistent-01", "COMPLETED",
+                       canonical(restore_result).decode()))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("old-failed-stop", "f"*64, "stop", "persistent-01", "SUPERSEDED", '{"error":"STOP_TIMEOUT"}'))
+        self.restart()
+        result = self.recover()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual("READY", self.row()["state"])
+        with self.registry.transaction(read_only=True) as c:
+            self.registry.runtime._start_guard(c, self.row())
+
+    def test_recover_still_rejects_incomplete_database_reservation_and_unbacked_superseded(self):
+        from . import test_postgresql_release as release_fixture
+        journal = release_fixture.ReleaseTests.retained_database(self)
+        op = json.loads((journal / "request.json").read_bytes())["operationId"]
+        self.restart()
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET status='PENDING' WHERE id=?", (op,))
+        denied = self.recover()
+        self.assertFalse(denied["ok"], denied)
+        self.assertEqual("RECOVERY_REQUIRED", denied["error"]["code"])
+        # 裏付けとなる完了済みrestore journalなしの偽SUPERSEDED操作は拒否される。
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET status='COMPLETED' WHERE id=?", (op,))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("fake-superseded-stop", "e"*64, "stop", "persistent-01", "SUPERSEDED", "{}"))
+        denied = self.recover()
+        self.assertFalse(denied["ok"], denied)
+        self.assertEqual("RECOVERY_REQUIRED", denied["error"]["code"])
+        with self.registry.transaction(read_only=True) as c:
+            with self.assertRaises(RegistryError):
+                self.registry.runtime._start_guard(c, self.row())
+
+    def test_new_p1_public_stop_joins_direct_stop_with_backed_superseded_stop_and_rejects_unbacked(self):
+        from . import test_postgresql_release as release_fixture
+        from .build_inputs import digest
+        from .local_ipc import make_private
+        from . import storage
+        old_journal = release_fixture.ReleaseTests.retained_database(self)
+        old_gen = json.loads((old_journal / "request.json").read_bytes())["target"]["generation"]
+        restore_op = "pg-media-restore-stop-join"
+        restore_payload = dict(self.token, expectedGeneration=old_gen, snapshotId="snap-1",
+                               artifactId=self.request["artifactId"], generationId=self.generation, acceptEula=True)
+        restore_fp = digest(canonical(dict(command="restore", payload=restore_payload)))
+        restore_result = dict(instanceId="persistent-01", generation=self.generation,
+                              artifactId=self.request["artifactId"], prepared=True, restored=True,
+                              snapshotId="snap-1", operationId=restore_op, supersededGeneration=old_gen)
+        restore_journal = self.root / "manager/operations" / ("generation-" + restore_op)
+        restore_journal.mkdir(parents=True)
+        make_private(restore_journal, directory=True)
+        storage.write(restore_journal / "requested.json", canonical(dict(
+            operationId=restore_op, fingerprint=restore_fp, command="restore", payload=restore_payload,
+            old=dict(id="persistent-01", generation=old_gen, lease=self.token["leaseId"], epoch=self.token["epoch"]),
+            postgresqlMediaRestore=True)))
+        storage.write(restore_journal / "completed.json", canonical(restore_result))
+        run_id = "run-current-stop-join"
+        direct_stop_id = "direct-stop-current"
+        run_record = dict(runId=run_id, instanceId="persistent-01", generationId=self.generation,
+                          artifactId=self.request["artifactId"], nonce="cur-nonce",
+                          startOperationId="cur-start", startRequestHash="a"*64,
+                          endpoints=dict(management=None), jvmAndChildrenExited=False, runtimeSaveCompleted=False)
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (restore_op, restore_fp, "restore", "persistent-01", "COMPLETED", canonical(restore_result).decode()))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("old-failed-stop", "f"*64, "stop", "persistent-01", "SUPERSEDED", '{"error":"STOP_TIMEOUT"}'))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("cur-start", "a"*64, "start", "persistent-01", "COMPLETED", "{}"))
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                      (run_id, "persistent-01", self.generation, canonical(run_record).decode()))
+            c.execute("INSERT INTO run_admission VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      (run_id, "persistent-01", self.token["leaseId"], self.token["epoch"],
+                       self.generation, "cur-nonce", "OPEN", 1, None, "cur-start"))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (direct_stop_id, "b"*64, "stop", "persistent-01", "PENDING", json.dumps(dict(runId=run_id))))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("cur-ctrl-stop", "c"*64, "mod-control/STOP_BLOCK", "persistent-01", "PENDING", "{}"))
+            c.execute("UPDATE instances SET state='RUNNING',run_id=?,pending=0 WHERE id='persistent-01'", (run_id,))
+        self.registry.runtime.processes[run_id] = object()
+        self.registry.runtime.managed = SimpleNamespace(sessions={
+            "persistent-01": dict(direct_stop=True, stop_operation=direct_stop_id, run=run_id)})
+        joined_result = dict(instanceId="persistent-01", generation=self.generation, runId=run_id, runtimeStopped=True)
+        with patch.object(self.registry.runtime, "refresh"), \
+                patch.object(self.registry.runtime, "_active", return_value=self.destination), \
+                patch.object(self.registry.runtime, "_join_direct_stop", return_value=joined_result) as joined:
+            res = self.registry.execute("stop", dict(self.token, timeoutSeconds=10), operation_id="pub-stop-join")
+        self.assertEqual(joined_result, res)
+        joined.assert_called_once()
+        # 裏付けとなるrestore記録を消した偽SUPERSEDED旧stopは公開stopでRECOVERY_REQUIRED拒否される。
+        with self.registry.transaction() as c:
+            c.execute("DELETE FROM runtime_operations WHERE id=?", (restore_op,))
+        with patch.object(self.registry.runtime, "refresh"), \
+                patch.object(self.registry.runtime, "_active", return_value=self.destination), \
+                patch.object(self.registry.runtime, "_join_direct_stop", return_value=joined_result) as joined2:
+            with self.assertRaises(RegistryError) as caught:
+                self.registry.execute("stop", dict(self.token, timeoutSeconds=10), operation_id="pub-stop-unbacked")
+        self.assertEqual("RECOVERY_REQUIRED", caught.exception.code)
+        joined2.assert_not_called()
+
 
 class RecordedProcessTests(unittest.TestCase):
     def test_same_boot_live_unknown_reused_pid_and_group_are_distinguished(self):

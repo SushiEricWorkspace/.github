@@ -269,3 +269,292 @@ class MediaRestoreTests(unittest.TestCase):
         self.pg.prepare.assert_not_called()
         self.assertEqual("RECOVERY_REQUIRED", self.record()[0]["status"])
         self.assertEqual(3, len(self.record()[1]))
+
+    def _setup_abnormal_generation(self, *, pending_stop=False, mod_control_stop=False):
+        from .local_ipc import make_private
+        old_gen = "33333333-3333-4333-8333-333333333333"
+        old_op = "11111111-1111-4111-8111-111111111111"
+        old_dir = self.root / "instances/persistent-01/generations" / old_gen
+        old_dir.mkdir(parents=True)
+        make_private(old_dir, directory=True)
+        old_world = old_dir / "world"
+        old_world.mkdir()
+        (old_world / "dirty.marker").write_bytes(b"dirty-original")
+        old_binding = dict(connectionReference="fixture", deployment="persistent-01", database="old_dirty_db",
+                           worldUuid="22222222-2222-4222-8222-222222222222", generation=old_gen,
+                           worldRoot=str(old_world), worldIdentity="old-world-id",
+                           ownershipDirectory=str(self.request["ownershipDirectory"]), ownershipIdentity="old-owner-id")
+        self.backend.restore_settings["failed"] = dict(binding=deepcopy(old_binding))
+        old_settings = dict(binding=old_binding, allocationOperationId=old_op)
+        old_settings_raw = canonical(old_settings)
+        storage.write(old_dir / "postgresql.json", old_settings_raw)
+        active = self.root / "instances/persistent-01/active.json"
+        storage.write(active, canonical(dict(version=1, generationId=old_gen, artifactId=self.request["artifactId"])))
+        old_journal = self.root / "manager/operations" / ("pg-" + old_op)
+        old_journal.mkdir(parents=True)
+        old_req = dict(self.request, operationId=old_op, purpose="NEW_GAME", snapshotSha256=None,
+                       databaseName="old_dirty_db", ownerRole="old_owner", maintenanceRole="old_maint",
+                       runtimeRole="old_game", worldRoot=str(old_world),
+                       target=dict(self.request["target"], generation=old_gen))
+        old_raw = canonical(old_req)
+        old_meta = {k: old_req[k] for k in ("purpose", "operationId", "target", "snapshotSha256")}
+        old_meta["requestSha256"] = digest(old_raw)
+        old_cap = json.loads(self.f.cap)
+        old_cap["operation"] = old_meta
+        old_cap_raw = canonical(old_cap)
+        old_token = dict(self.f.f.token, expectedGeneration=None)
+        old_receipt = dict(format=1, operation=old_meta, artifactId=self.request["artifactId"],
+                           token=old_token,
+                           capacityConfirmationSha256=digest(old_cap_raw),
+                           database=dict(oid="77", name="old_dirty_db", owner="old_owner", tablespace="1663", cluster="123456"),
+                           data=dict(purpose="NEW_GAME", status=dict(state=dict(binding=old_binding))),
+                           state="INITIALIZED")
+        old_receipt_raw = canonical(old_receipt)
+        storage.write(old_journal / "request.json", old_raw)
+        storage.write(old_journal / "capacity.json", old_cap_raw)
+        storage.write(old_journal / "receipt.json", old_receipt_raw)
+        old_gen_record = dict(version=2, generationId=old_gen, artifactId=self.request["artifactId"],
+                              layoutId="sushieric-generation-postgresql-v1", operationId="old-gen-prepare",
+                              allocationOperationId=old_op, allocationReceiptSha256=digest(old_receipt_raw),
+                              database=old_binding, postgresSettingsSha256=digest(old_settings_raw), files=[])
+        storage.write(old_dir / "generation.json", canonical(old_gen_record))
+        old_prep_journal = self.root / "manager/operations/generation-old-gen-prepare"
+        old_prep_journal.mkdir(parents=True)
+        make_private(old_prep_journal, directory=True)
+        old_prep_result = dict(instanceId="persistent-01", generation=old_gen, prepared=True)
+        storage.write(old_prep_journal / "prepared.json", canonical(dict(recordHash=digest(canonical(old_gen_record)))))
+        storage.write(old_prep_journal / "committed.json", canonical(old_prep_result))
+        old_alloc_fp = digest(canonical(dict(requestSha256=old_meta["requestSha256"], token=old_token,
+                                             capacityConfirmationSha256=digest(old_cap_raw))))
+        old_run = dict(runId="run-abnormal", instanceId="persistent-01", generationId=old_gen,
+                       artifactId=self.request["artifactId"], nonce="ab-nonce",
+                       endpoints=dict(management=None),
+                       startOperationId="start-abnormal", startRequestHash="a"*64,
+                       creation=dict(pid=99991), identity=dict(pid=99991, bootId="boot-1"),
+                       jvmAndChildrenExited=False, runtimeSaveCompleted=False)
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (old_op, old_alloc_fp, "pg-allocate-NEW_GAME", "persistent-01", "COMPLETED",
+                       canonical(dict(receiptSha256=digest(old_receipt_raw), journal=str(old_journal))).decode()))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("old-gen-prepare", "f"*64, "prepare", "persistent-01", "COMPLETED",
+                       canonical(old_prep_result).decode()))
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                      (old_op, "pg-database:" + old_cap["clusterReference"] + ":old_dirty_db", "persistent-01",
+                       self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("start-abnormal", "a"*64, "start", "persistent-01", "COMPLETED", "{}"))
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                      ("run-abnormal", "persistent-01", old_gen, canonical(old_run).decode()))
+            c.execute("INSERT INTO run_admission VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      ("run-abnormal", "persistent-01", self.f.f.token["leaseId"], self.f.f.token["epoch"],
+                       old_gen, "ab-nonce", "OPEN", 1, None, "start-abnormal"))
+            c.execute("INSERT INTO endpoint_reservations VALUES(?,?,?,?,?,?,?,?)",
+                      ("run-abnormal", "persistent-01", "minecraft", "127.0.0.1", "tcp", "127.0.0.1", 26500, 0))
+            if pending_stop:
+                c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                          ("stop-abnormal", "b"*64, "stop", "persistent-01", "RECOVERY_REQUIRED", '{"error":"STOP_TIMEOUT"}'))
+                c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                          ("stop-abnormal", "artifact:" + self.request["artifactId"], "persistent-01",
+                           self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+                c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                          ("stop-abnormal", "stop:stop-abnormal", "persistent-01",
+                           self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+            if mod_control_stop:
+                c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                          ("direct-stop-1234", "b"*64, "stop", "persistent-01", "PENDING", '{"runId":"run-abnormal"}'))
+                c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                          ("ctrl-stop-block", "c"*64, "mod-control/STOP_BLOCK", "persistent-01", "RECOVERY_REQUIRED", "{}"))
+                c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                          ("ctrl-stop-block", "stop:direct-stop-1234", "persistent-01",
+                           self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+            c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',generation=?,artifact=?,generation_bound=1,run_id='run-abnormal',pending=? WHERE id='persistent-01'",
+                      (old_gen, self.request["artifactId"], 1 if (pending_stop or mod_control_stop) else 0))
+        self.payload["expectedGeneration"] = old_gen
+        self.f.f.token["expectedGeneration"] = old_gen
+        self.backend.close_database = Mock(return_value=dict(oid="77", name="old_dirty_db", owner="old_owner",
+                                                             tablespace="1663", cluster="123456",
+                                                             runtimeConnect=False, maintenanceConnect=False, backends=0, prepared=0))
+        old_active_gen = patch.object(self.registry.runtime, "_active_generation",
+                                      side_effect=lambda row: old_dir if row["generation"] == old_gen else Path(self.request["worldRoot"]).parent)
+        old_active_gen.start()
+        self.addCleanup(old_active_gen.stop)
+        def prepared_replace(payload, operation, *, initial_data, deadline, allow_recovery=False):
+            self.assertTrue(allow_recovery)
+            self.trace.append("prepare")
+            with self.registry.transaction() as c:
+                c.execute("UPDATE instances SET generation=?,artifact=?,generation_bound=1,state='READY',pending=0,run_id=NULL,runtime_proof=NULL,clean_proof=NULL WHERE id='persistent-01'",
+                          (self.payload["generationId"], self.payload["artifactId"]))
+            return dict(prepared=True, generation=self.payload["generationId"])
+        self.pg.prepare.side_effect = prepared_replace
+        return old_gen, old_dir, old_run
+
+    def test_abnormal_recovery_required_restore_succeeds_and_preserves_old_evidence(self):
+        old_gen, old_dir, old_run = self._setup_abnormal_generation(pending_stop=True)
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            result = self.run_restore()
+        self.assertTrue(result["restored"])
+        self.assertEqual(old_gen, result["supersededGeneration"])
+        self.assertEqual(2, self.backend.close_database.call_count)
+        self.assertIs(True, self.backend.close_database.call_args_list[0].kwargs.get("revoke"))
+        self.assertIs(True, self.backend.close_database.call_args_list[0].kwargs.get("require_closed"))
+        self.assertIs(False, self.backend.close_database.call_args_list[1].kwargs.get("revoke"))
+        self.assertIs(True, self.backend.close_database.call_args_list[1].kwargs.get("require_closed"))
+        row, refs, instance = self.record()
+        self.assertEqual("COMPLETED", row["status"])
+        self.assertEqual([], refs)
+        self.assertEqual("READY", instance["state"])
+        self.assertEqual(0, instance["pending"])
+        self.assertIsNone(instance["run_id"])
+        self.assertEqual(b"dirty-original", (old_dir / "world/dirty.marker").read_bytes())
+        with self.registry.transaction(read_only=True) as c:
+            stored_run = json.loads(c.execute("SELECT record FROM runs WHERE id='run-abnormal'").fetchone()[0])
+            self.assertEqual(old_run, stored_run)
+            self.assertEqual("BLOCKED", c.execute("SELECT gate FROM run_admission WHERE run='run-abnormal'").fetchone()[0])
+            self.assertIsNone(c.execute("SELECT 1 FROM endpoint_reservations WHERE instance='persistent-01'").fetchone())
+            self.assertEqual("SUPERSEDED", c.execute("SELECT status FROM runtime_operations WHERE id='stop-abnormal'").fetchone()[0])
+
+    def test_abnormal_reset_and_mod_control_direct_stop_failure_recover_cleanly(self):
+        old_gen, _, _ = self._setup_abnormal_generation(mod_control_stop=True)
+        self.payload.pop("snapshotId")
+        self.payload["templateId"] = "smoke-v1"
+        template = dict(snapshotId="source", artifactId=self.request["artifactId"], manifestHash=self.source_hash)
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True), \
+                patch("dev_server.template_control.TemplateControl.registered", return_value=template), \
+                patch("dev_server.template_initialization.check_runtime"), \
+                patch("dev_server.runtime_bundle.verify_bundle", return_value={"layoutId": "sushieric-generation-postgresql-v1"}):
+            result = self.registry.execute("reset", self.payload, operation_id=self.operation)
+        self.assertTrue(result["restored"])
+        self.assertEqual(old_gen, result["supersededGeneration"])
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual("SUPERSEDED", c.execute("SELECT status FROM runtime_operations WHERE id='direct-stop-1234'").fetchone()[0])
+            self.assertEqual("SUPERSEDED", c.execute("SELECT status FROM runtime_operations WHERE id='ctrl-stop-block'").fetchone()[0])
+            self.assertIsNone(c.execute("SELECT 1 FROM reservations WHERE operation='ctrl-stop-block'").fetchone())
+
+    def test_abnormal_restore_rejects_live_old_process_before_allocation(self):
+        old_gen, old_dir, _ = self._setup_abnormal_generation()
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=False):
+            with self.assertRaises(Exception):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        self.backend.close_database.assert_not_called()
+        self.assertEqual([], self.trace)
+        self.assertEqual(b"dirty-original", (old_dir / "world/dirty.marker").read_bytes())
+
+    def test_abnormal_restore_rejects_remaining_old_pg_backends_before_allocation(self):
+        self._setup_abnormal_generation()
+        self.backend.close_database.side_effect = ContractError("旧DBに残存backendがあります")
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaisesRegex(ContractError, "backend"):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.trace)
+
+    def test_abnormal_restore_rejects_non_start_stop_incomplete_operation_before_allocation(self):
+        self._setup_abnormal_generation()
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("pending-alloc", "e"*64, "pg-allocate-RESTORE_EMPTY", "persistent-01", "RECOVERY_REQUIRED", "{}"))
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaises(Exception):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        self.assertEqual([], self.trace)
+
+    def test_abnormal_restore_prepare_failure_preserves_old_abnormal_state(self):
+        old_gen, old_dir, old_run = self._setup_abnormal_generation(pending_stop=True)
+        self.pg.prepare.side_effect = OSError("prepare失敗fake")
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaises(OSError):
+                self.run_restore()
+        self.assertEqual(b"dirty-original", (old_dir / "world/dirty.marker").read_bytes())
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual("OPEN", c.execute("SELECT gate FROM run_admission WHERE run='run-abnormal'").fetchone()[0])
+            self.assertIsNotNone(c.execute("SELECT 1 FROM endpoint_reservations WHERE run='run-abnormal'").fetchone())
+            self.assertEqual("RECOVERY_REQUIRED", c.execute("SELECT status FROM runtime_operations WHERE id='stop-abnormal'").fetchone()[0])
+            self.assertEqual(old_run, json.loads(c.execute("SELECT record FROM runs WHERE id='run-abnormal'").fetchone()[0]))
+
+    def test_p1_1_dry_run_does_not_revoke_old_database_and_invalid_source_skips_close(self):
+        self._setup_abnormal_generation()
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            preview = self.registry.execute("restore", self.payload, operation_id=self.operation, dry_run=True)
+        self.assertTrue(preview["dryRun"])
+        # dry_runはREVOKEを発行してはならない（revoke=False, require_closed=Falseでの読み取り観測のみ）。
+        self.assertTrue(self.backend.close_database.called)
+        self.assertIs(False, self.backend.close_database.call_args.kwargs.get("revoke"))
+        self.assertIs(False, self.backend.close_database.call_args.kwargs.get("require_closed"))
+        self.backend.close_database.reset_mock()
+        self.manifest["postgresql"]["manifestSha256"] = "e" * 64
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaises(ContractError):
+                self.run_restore()
+        self.backend.close_database.assert_not_called()
+
+    def test_p1_2_past_generation_live_process_and_spawn_pending_and_bad_stop_ref_rejected(self):
+        self._setup_abnormal_generation()
+        past_run = dict(runId="run-older-gen", instanceId="persistent-01", generationId="44444444-4444-4444-8444-444444444444",
+                        artifactId=self.request["artifactId"], nonce="older-nonce", endpoints=dict(management=None),
+                        startOperationId="start-older", startRequestHash="a"*64,
+                        creation=dict(pid=88888), identity=dict(pid=88888, bootId="boot-1"),
+                        jvmAndChildrenExited=False, runtimeSaveCompleted=False)
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                      ("run-older-gen", "persistent-01", past_run["generationId"], canonical(past_run).decode()))
+        def gone_side_effect(creation, identity, nonce):
+            return nonce != "older-nonce"
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", side_effect=gone_side_effect):
+            with self.assertRaises(ContractError):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        with self.registry.transaction() as c:
+            c.execute("DELETE FROM runs WHERE id='run-older-gen'")
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("offline-h:55555555-5555-4555-8555-555555555555", "f"*64, "offline-h-session", "persistent-01",
+                       "COMPLETED", canonical(dict(sessionId="55555555-5555-4555-8555-555555555555",
+                                                   resourceState="CLOSED", gateState="CLOSED",
+                                                   creation=None, spawnPending=True)).decode()))
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaises(ContractError):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        # 任意操作者によるstop:予約（bad_stop_ref）と不正なpg-database:予約も割当前に拒否される。
+        with self.registry.transaction() as c:
+            c.execute("DELETE FROM runtime_operations WHERE id='offline-h:55555555-5555-4555-8555-555555555555'")
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("stop-fail-1", "b"*64, "stop", "persistent-01", "RECOVERY_REQUIRED", "{}"))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("foreign-op", "e"*64, "restore", "persistent-01", "COMPLETED", "{}"))
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                      ("foreign-op", "stop:stop-fail-1", "persistent-01",
+                       self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaisesRegex(ContractError, "stop予約"):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+        with self.registry.transaction() as c:
+            c.execute("DELETE FROM reservations WHERE operation='foreign-op'")
+            c.execute("DELETE FROM runtime_operations WHERE id IN ('stop-fail-1','foreign-op')")
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                      ("unknown-alloc", "pg-database:fixture_cluster:unknown_db", "persistent-01",
+                       self.f.f.token["leaseId"], self.f.f.token["epoch"]))
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True):
+            with self.assertRaises(Exception):
+                self.run_restore()
+        self.assertFalse(self.backend.created)
+
+    def test_p1_3_post_prepare_failure_preserves_old_abnormal_ops_and_admission(self):
+        self._setup_abnormal_generation(pending_stop=True)
+        # 親確定前のcompleted.json書込失敗でも旧状態が書き換わらないことを検証する。
+        write = storage.write
+        def fail_completed(path, raw, *args, **kwargs):
+            if path.name == "completed.json":
+                raise OSError("completed.json失敗fake")
+            return write(path, raw, *args, **kwargs)
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True), \
+                patch("dev_server.postgresql_media_restore.storage.write", side_effect=fail_completed):
+            with self.assertRaises(OSError):
+                self.run_restore()
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual("OPEN", c.execute("SELECT gate FROM run_admission WHERE run='run-abnormal'").fetchone()[0])
+            self.assertIsNotNone(c.execute("SELECT 1 FROM endpoint_reservations WHERE run='run-abnormal'").fetchone())
+            self.assertEqual("RECOVERY_REQUIRED", c.execute("SELECT status FROM runtime_operations WHERE id='stop-abnormal'").fetchone()[0])
