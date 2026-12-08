@@ -308,6 +308,51 @@ class PostgresqlBackend:
                 "CONNECT操作後に元DBが変更されました")
         return result
 
+    def close_database(self, request, *, expected_database, deadline, revoke=True, require_closed=True):
+        """異常終了した旧DBのruntime/maintenance CONNECTを閉門し、残存backend/2PC 0件を確認する。"""
+        db, owner, maintenance, runtime = (request[name] for name in ("databaseName", "ownerRole", "maintenanceRole", "runtimeRole"))
+        expected = expected_database
+        require(all(type(expected[k]) is str and 0 < len(expected[k]) <= 10
+                    and expected[k][0] != "0" and expected[k].isascii() and expected[k].isdecimal()
+                    and int(expected[k]) <= 4294967295 for k in ("oid", "tablespace"))
+                and expected["name"] == db and expected["owner"] == owner
+                and type(expected["cluster"]) is str and expected["cluster"].isascii()
+                and expected["cluster"].isdecimal(), "元DBの生成識別が不正です")
+        query = f"""SELECT json_build_object('oid',oid::text,'name',datname,'owner',pg_get_userbyid(datdba),
+            'tablespace',dattablespace::text,'runtimeConnect',has_database_privilege('{runtime}',oid,'CONNECT'),
+            'maintenanceConnect',has_database_privilege('{maintenance}',oid,'CONNECT'),
+            'backends',(SELECT count(*) FROM pg_stat_activity WHERE datid={expected['oid']} AND pid<>pg_backend_pid()),
+            'prepared',(SELECT count(*) FROM pg_prepared_xacts WHERE database='{db}'),
+            'cluster',(SELECT system_identifier::text FROM pg_control_system()))
+            FROM pg_database WHERE oid={expected['oid']} AND datname='{db}' AND dattablespace=(SELECT oid FROM pg_tablespace WHERE spcname='pg_default');"""
+        observed = json.loads(self._sql("admin", query, deadline=deadline))
+        require(all(str(observed[k]) == expected[k] for k in ("oid", "name", "owner", "tablespace", "cluster"))
+                and type(observed["runtimeConnect"]) is bool and type(observed["maintenanceConnect"]) is bool
+                and type(observed["backends"]) is int and type(observed.get("prepared", 0)) is int,
+                "閉門対象の元DBが一致しません")
+        if revoke and (observed["runtimeConnect"] or observed["maintenanceConnect"]):
+            check = f"""DO $pg_target$ BEGIN
+              IF NOT EXISTS(SELECT 1 FROM pg_database WHERE oid={expected['oid']} AND datname='{db}'
+                AND datdba=(SELECT oid FROM pg_roles WHERE rolname='{owner}') AND dattablespace={expected['tablespace']})
+                OR (SELECT system_identifier::text FROM pg_control_system()) <> '{expected['cluster']}'
+              THEN RAISE EXCEPTION 'PG target changed'; END IF;
+            END; $pg_target$;"""
+            sql_revoke = (f'REVOKE CONNECT ON DATABASE "{db}" FROM "{runtime}"; '
+                          f'REVOKE CONNECT ON DATABASE "{db}" FROM "{maintenance}";')
+            self._sql("admin", "BEGIN; " + check + f' SET LOCAL ROLE "{owner}"; ' + sql_revoke +
+                      " RESET ROLE; " + check + " COMMIT;", deadline=deadline)
+            observed = json.loads(self._sql("admin", query, deadline=deadline))
+            require(all(str(observed[k]) == expected[k] for k in ("oid", "name", "owner", "tablespace", "cluster"))
+                    and type(observed["runtimeConnect"]) is bool and type(observed["maintenanceConnect"]) is bool
+                    and type(observed["backends"]) is int and type(observed.get("prepared", 0)) is int,
+                    "閉門後に元DBが変更されました")
+        if require_closed:
+            require(observed["runtimeConnect"] is False and observed["maintenanceConnect"] is False,
+                    "旧DBのCONNECT閉門を確認できません")
+        require(observed["backends"] == 0 and observed.get("prepared", 0) == 0,
+                "旧DBに残存backendまたは未解決2PCトランザクションがあります")
+        return observed
+
     def _host(self, settings, command, *, operation, phase, deadline):
         self._verify_files()
         path = self.settings_root / (operation + "-" + phase + ".json")

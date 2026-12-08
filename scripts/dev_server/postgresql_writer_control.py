@@ -252,13 +252,19 @@ class PostgresqlWriterControl:
         meta["priorRunId"] = row["run_id"]
         if dry:
             return dict(dryRun=True, wouldExecute="writer-open")
+        with self.registry.transaction(read_only=True) as connection:
+            held_reservations = [dict(r) for r in connection.execute(
+                "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+        from .postgresql_release import verify_database_reservations
+        verify_database_reservations(self.registry, pg, row, held_reservations, request["operationId"], conflict_code="WRITER_PENDING")
         with self.registry.transaction() as connection:
             checked = dict(self.registry._instance(connection, row["id"]))
             self.registry._token(checked, payload)
             require(all(checked[k] == row[k] for k in ("state", "generation", "artifact", "pending"))
                     and not any(checked[k] for k in ("writers", "children", "pending")), "WRITER_PENDING", "競合する所有者がいます")
-            require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND operation!=?",
-                    (row["id"], request["operationId"])).fetchone(), "WRITER_PENDING", "競合する予約があります")
+            current_reservations = [dict(r) for r in connection.execute(
+                "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+            require(current_reservations == held_reservations, "WRITER_PENDING", "競合する予約があります")
             require(connection.execute("SELECT count(*) FROM runtime_operations WHERE command=? AND status!='COMPLETED'",
                                        (COMMAND,)).fetchone()[0] < 4, "WRITER_PENDING", "H session上限です")
             self._operation(meta, operation, fingerprint, "writer-open", {}, connection=connection)
@@ -456,6 +462,11 @@ class PostgresqlWriterControl:
         row = self._bound(dict(instanceId=meta["instanceId"], leaseId=meta["leaseId"],
                                epoch=meta["epoch"], expectedGeneration=meta["generation"]), observing=True)
         _, allocation = pg.settings(row, self.registry.runtime._paths(row["id"]) / "generations" / row["generation"])
+        with self.registry.transaction(read_only=True) as connection:
+            held_reservations = [dict(r) for r in connection.execute(
+                "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+        from .postgresql_release import verify_database_reservations
+        verify_database_reservations(self.registry, pg, row, held_reservations, allocation["operationId"], conflict_code="WRITER_PENDING")
         # 閉じた元sessionの同一予約だけを再取得し、書込Hは生成しない。
         with self.registry.transaction() as connection:
             row = self.registry._instance(connection, meta["instanceId"])
@@ -463,8 +474,9 @@ class PostgresqlWriterControl:
                     and row["state"] in {"READY", "LEASED_STOPPED", "RECOVERY_REQUIRED"}, "WRITER_PENDING", "lookup開始前に枠が変わりました")
             self.registry._token(row, dict(instanceId=meta["instanceId"], leaseId=meta["leaseId"], epoch=meta["epoch"], expectedGeneration=meta["generation"]),
                                  allow_recovery=True)
-            require(not connection.execute("SELECT 1 FROM reservations WHERE instance=? AND operation!=?",
-                    (row["id"], allocation["operationId"])).fetchone(),
+            current_reservations = [dict(r) for r in connection.execute(
+                "SELECT * FROM reservations WHERE instance=? ORDER BY operation,reference", (row["id"],))]
+            require(current_reservations == held_reservations,
                     "WRITER_PENDING", "lookup開始前に競合する予約があります")
             require(connection.execute("SELECT count(*) FROM runtime_operations WHERE command=? AND status!='COMPLETED'",
                                        (COMMAND,)).fetchone()[0] < 4, "WRITER_PENDING", "H session上限です")

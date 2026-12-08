@@ -706,3 +706,222 @@ class StoppedReleaseTests(RegistryFixture, unittest.TestCase):
             response=self.invoke(operation="normal-release")
         self.assertTrue(response["ok"],response)
         self.assertTrue(response["result"]["replayed"])
+
+
+class SupersededReleaseTests(RegistryFixture, unittest.TestCase):
+    setUp = ReleaseTests.setUp
+    prepare = ReleaseTests.prepare
+    row = ReleaseTests.row
+    ready = ReleaseTests.ready
+    invoke = ReleaseTests.invoke
+    release_ok = ReleaseTests.release_ok
+    rejected = ReleaseTests.rejected
+    retained_database = ReleaseTests.retained_database
+
+    def _setup_superseded_restore_ready(self):
+        from .build_inputs import digest, regular_bytes
+        from .local_ipc import make_private
+        from . import storage
+        self.adopted_restore_fixture = runtime_fixture.PostgresqlRuntimeTests.adopted_restore_fixture.__get__(self)
+        self.adopted_restore_fixture()
+        self.prepare()
+        self.token["expectedGeneration"] = self.generation
+        # 旧世代の完了済みNEW_GAME割当とpg-database永久予約を構成する。
+        old_gen = str(uuid.uuid4())
+        old_op = str(uuid.uuid4())
+        old_journal = self.root / "manager/operations" / ("pg-" + old_op)
+        old_journal.mkdir(parents=True)
+        make_private(old_journal, directory=True)
+        base_journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
+        old_req = json.loads(regular_bytes(base_journal / "request.json"))
+        old_req.update(operationId=old_op, purpose="NEW_GAME", snapshotSha256=None, databaseName="old_retained_db",
+                       target=dict(old_req["target"], generation=old_gen),
+                       worldRoot=str(self.root / "instances" / self.token["instanceId"] / "generations" / old_gen / "world"))
+        old_req_raw = canonical(old_req)
+        old_meta = {k: old_req[k] for k in ("purpose", "operationId", "target", "snapshotSha256")}
+        old_meta["requestSha256"] = digest(old_req_raw)
+        old_cap = json.loads(regular_bytes(base_journal / "capacity.json"))
+        old_cap["operation"] = old_meta
+        old_cap_raw = canonical(old_cap)
+        old_receipt = json.loads(regular_bytes(base_journal / "receipt.json"))
+        old_receipt.update(state="INITIALIZED", operation=old_meta, capacityConfirmationSha256=digest(old_cap_raw),
+                           token=dict(self.token, expectedGeneration=None))
+        old_receipt_raw = canonical(old_receipt)
+        storage.write(old_journal / "request.json", old_req_raw)
+        storage.write(old_journal / "capacity.json", old_cap_raw)
+        storage.write(old_journal / "receipt.json", old_receipt_raw)
+        old_target = self.destination.parent / old_gen
+        old_target.mkdir()
+        make_private(old_target, directory=True)
+        old_record = json.loads(regular_bytes(self.destination / "generation.json"))
+        old_record.update(generationId=old_gen, operationId="old-gen-prepare",
+                          allocationOperationId=old_op, allocationReceiptSha256=digest(old_receipt_raw))
+        storage.write(old_target / "generation.json", canonical(old_record))
+        old_prep_journal = self.root / "manager/operations/generation-old-gen-prepare"
+        old_prep_journal.mkdir()
+        make_private(old_prep_journal, directory=True)
+        old_prep_result = dict(instanceId=self.token["instanceId"], generation=old_gen, prepared=True)
+        storage.write(old_prep_journal / "prepared.json", canonical(dict(recordHash=digest(canonical(old_record)))))
+        storage.write(old_prep_journal / "committed.json", canonical(old_prep_result))
+        old_alloc_fp = digest(canonical(dict(requestSha256=old_meta["requestSha256"], token=old_receipt["token"],
+                                             capacityConfirmationSha256=digest(old_cap_raw))))
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (old_op, old_alloc_fp, "pg-allocate-NEW_GAME", self.token["instanceId"], "COMPLETED",
+                       canonical(dict(receiptSha256=digest(old_receipt_raw), journal=str(old_journal))).decode()))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("old-gen-prepare", "f"*64, "prepare", self.token["instanceId"], "COMPLETED",
+                       canonical(old_prep_result).decode()))
+            c.execute("INSERT INTO reservations VALUES(?,?,?,?,?)",
+                      (old_op, "pg-database:" + old_cap["clusterReference"] + ":old_retained_db",
+                       self.token["instanceId"], self.token["leaseId"], self.token["epoch"]))
+        old_run = dict(runId="ab-run", instanceId=self.token["instanceId"], generationId=old_gen,
+                       artifactId=self.request["artifactId"], nonce="ab-nonce",
+                       startOperationId="ab-start", startRequestHash="a"*64,
+                       creation=dict(pid=77771), identity=dict(pid=77771, bootId="boot-1"),
+                       jvmAndChildrenExited=False, runtimeSaveCompleted=False)
+        old_h_session = str(uuid.uuid4())
+        old_h_meta = dict(writerMode="offline-pg", storageContractVersion=2, instanceId=self.token["instanceId"],
+                          leaseId=self.token["leaseId"], epoch=self.token["epoch"], generation=old_gen,
+                          artifactId=self.request["artifactId"], sessionId=old_h_session,
+                          resourceState="CLOSED", gateState="CLOSED", pending="unresolved-edit",
+                          creation=dict(pid=77772), identity=dict(pid=77772, bootId="boot-1"), processNonce="h-nonce")
+        restore_op = "pg-media-restore-op"
+        restore_payload = dict(self.token, expectedGeneration=old_gen, snapshotId="snap-1",
+                               artifactId=self.request["artifactId"], generationId=self.generation, acceptEula=True)
+        restore_fp = digest(canonical(dict(command="restore", payload=restore_payload)))
+        restore_result = dict(instanceId=self.token["instanceId"], generation=self.generation,
+                              artifactId=self.request["artifactId"], prepared=True, restored=True,
+                              snapshotId="snap-1", operationId=restore_op, supersededGeneration=old_gen)
+        restore_journal = self.root / "manager/operations" / ("generation-" + restore_op)
+        restore_journal.mkdir(parents=True)
+        make_private(restore_journal, directory=True)
+        storage.write(restore_journal / "requested.json", canonical(dict(
+            operationId=restore_op, fingerprint=restore_fp, command="restore", payload=restore_payload,
+            old=dict(id=self.token["instanceId"], generation=old_gen,
+                     lease=self.token["leaseId"], epoch=self.token["epoch"]), postgresqlMediaRestore=True)))
+        storage.write(restore_journal / "completed.json", canonical(restore_result))
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("ab-start", "a"*64, "start", self.token["instanceId"], "COMPLETED", "{}"))
+            c.execute("INSERT INTO audit(at,operation,command) VALUES(?,?,?)", (self.now, "ab-start", "start"))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("ab-stop", "b"*64, "stop", self.token["instanceId"], "SUPERSEDED", '{"error":"STOP_TIMEOUT"}'))
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                      ("ab-run", self.token["instanceId"], old_gen, canonical(old_run).decode()))
+            c.execute("INSERT INTO run_admission VALUES(?,?,?,?,?,?,?,?,?,?)",
+                      ("ab-run", self.token["instanceId"], self.token["leaseId"], self.token["epoch"],
+                       old_gen, "ab-nonce", "BLOCKED", 1, None, "ab-start"))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("offline-h:" + old_h_session, "c"*64, "offline-h-session", self.token["instanceId"],
+                       "COMPLETED", canonical(old_h_meta).decode()))
+            c.execute("INSERT INTO writer_operations VALUES(?,?,?,?,?,?)",
+                      ("unresolved-edit", "d"*64, old_h_session, "host-edit", "PENDING", "{}"))
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      (restore_op, restore_fp, "restore", self.token["instanceId"], "COMPLETED",
+                       canonical(restore_result).decode()))
+        return old_gen, old_run
+
+    def test_restored_ready_release_succeeds_and_preserves_old_abnormal_records(self):
+        _, old_run = self._setup_superseded_restore_ready()
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.release_ok()
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual(old_run, json.loads(c.execute("SELECT record FROM runs WHERE id='ab-run'").fetchone()[0]))
+            self.assertEqual("SUPERSEDED", c.execute("SELECT status FROM runtime_operations WHERE id='ab-stop'").fetchone()[0])
+
+    def test_superseded_old_run_live_process_still_blocks_release(self):
+        self._setup_superseded_restore_ready()
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=False):
+            self.rejected("PROCESS_MISMATCH")
+
+    def test_superseded_old_run_unblocked_admission_still_blocks_release(self):
+        self._setup_superseded_restore_ready()
+        with self.registry.transaction() as c:
+            c.execute("UPDATE run_admission SET gate='OPEN' WHERE run='ab-run'")
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.rejected("PROOF_REQUIRED")
+
+    def test_new_game_disguised_as_restored_ready_is_rejected(self):
+        self._setup_superseded_restore_ready()
+        self.backend.state["phase"] = dict(type="new_game")
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.rejected("RECOVERY_REQUIRED")
+
+    def test_current_generation_unresolved_h_still_blocks_release_even_with_superseded_history(self):
+        self._setup_superseded_restore_ready()
+        current_h = str(uuid.uuid4())
+        meta = dict(writerMode="offline-pg", storageContractVersion=2, instanceId=self.token["instanceId"],
+                    leaseId=self.token["leaseId"], epoch=self.token["epoch"], generation=self.generation,
+                    artifactId=self.request["artifactId"], sessionId=current_h,
+                    resourceState="CLOSED", gateState="CLOSED", pending="current-edit",
+                    creation=dict(pid=77773), identity=dict(pid=77773, bootId="boot-1"), processNonce="cur-nonce")
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                      ("offline-h:" + current_h, "e"*64, "offline-h-session", self.token["instanceId"],
+                       "COMPLETED", canonical(meta).decode()))
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.rejected("RECOVERY_REQUIRED")
+
+    def test_p1_4_ready_release_rejects_past_lease_restore_without_current_lease_restore(self):
+        old_gen, _ = self._setup_superseded_restore_ready()
+        # restore記録を過去lease/epochのものに書き換え、現在leaseではrestoreしていないのにstart監査がある状態を作る。
+        restore_journal = self.root / "manager/operations/generation-pg-media-restore-op"
+        requested = json.loads((restore_journal / "requested.json").read_bytes())
+        requested["old"]["lease"] = "previous-lease"
+        requested["old"]["epoch"] = 0
+        (restore_journal / "requested.json").write_bytes(canonical(requested))
+        with self.registry.transaction() as c:
+            c.execute("DELETE FROM run_admission WHERE run='ab-run'")
+            c.execute("DELETE FROM runs WHERE id='ab-run'")
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.rejected("PROOF_REQUIRED")
+
+    def test_restored_new_generation_normal_stop_release_succeeds_with_old_abnormal_run(self):
+        from datetime import datetime, timezone
+        from .build_inputs import digest
+        from . import storage
+        from unittest.mock import Mock
+        _, old_run = self._setup_superseded_restore_ready()
+        self.backend.state.update(stateRevision=2, phase=dict(type="game_saved"))
+        self.registry.runtime.process_adapter = Mock()
+        self.registry.runtime.process_adapter.identity.return_value = None
+        self.registry.runtime.process_adapter.recorded_members.return_value = []
+        proof_path = self.root / "instances/persistent-01/diagnostics/new-normal-run/proof.json"
+        proof_path.parent.mkdir(parents=True)
+        manifest = self.destination / "runtime/runtime.json"
+        identity = dict(pid=525252, startMillis=2000, startId="2000", bootId="fixture-boot")
+        proof = dict(schemaVersion=1, instanceId=self.token["instanceId"], generationId=self.generation,
+            startNonce="new-nonce", phase="STOPPED", requiresSupervisorProcessExit=True,
+            requiresExternalWriterDrain=True, modSaveCompleted=True, vanillaShutdownTailReached=True,
+            identity=dict(pid=identity["pid"], processStartedAt=datetime.fromtimestamp(2, timezone.utc).isoformat(),
+                cwd=str(self.destination), artifactId=self.request["artifactId"],
+                runtimeManifestSha256=digest(manifest.read_bytes()), runtimeManifest=str(manifest)),
+            startup=dict(ready=True, managementEnabled=True, managementStarted=True, unknownWriters=[],
+                roots=dict(world=str(self.destination / "world"), config=str(self.destination / "config"),
+                    modConfig=str(self.destination / "config/SushiEricServerMod"))),
+            saves=dict(failures=[], pendingWriters=0, drained=True, success=True,
+                results={k: True for k in ("management-drain", "money-history", "shop-history", "shop-stocks", "player-data")}))
+        raw = canonical(proof)
+        storage.write(proof_path, raw)
+        new_run = dict(runId="new-normal-run", instanceId=self.token["instanceId"], generationId=self.generation,
+            artifactId=self.request["artifactId"], nonce="new-nonce", endpoints=dict(management=None),
+            startOperationId="new-start", startRequestHash="9"*64, creation=dict(pid=identity["pid"]),
+            identity=identity, proofPath=str(proof_path), manifestHash=digest(manifest.read_bytes()),
+            proofHash=digest(raw), stopRequested=True, stopAcknowledged=True,
+            jvmAndChildrenExited=True, runtimeSaveCompleted=True, exitCode=0)
+        with self.registry.transaction() as c:
+            c.execute("INSERT INTO runtime_operations VALUES(?,?,?,?,?,?)",
+                ("new-start", "9"*64, "start", self.token["instanceId"], "COMPLETED", "{}"))
+            c.execute("INSERT INTO audit(at,operation,command) VALUES(?,?,?)", (self.now, "new-start", "start"))
+            c.execute("INSERT INTO runs VALUES(?,?,?,?)",
+                ("new-normal-run", self.token["instanceId"], self.generation, canonical(new_run).decode()))
+            c.execute("INSERT INTO run_admission VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("new-normal-run", self.token["instanceId"], self.token["leaseId"], self.token["epoch"],
+                 self.generation, "new-nonce", "BLOCKED", 0, None, "new-start"))
+            c.execute("UPDATE instances SET state='LEASED_STOPPED',run_id='new-normal-run',runtime_proof=? WHERE id=?",
+                (canonical(dict(runId="new-normal-run", nonce="new-nonce", proofHash=digest(raw))).decode(), self.token["instanceId"]))
+        with patch("dev_server.postgresql_release.runtime_process.recorded_gone", return_value=True):
+            self.release_ok()
+        with self.registry.transaction(read_only=True) as c:
+            self.assertEqual(old_run, json.loads(c.execute("SELECT record FROM runs WHERE id='ab-run'").fetchone()[0]))

@@ -627,6 +627,87 @@ class ConnectTransactionTests(unittest.TestCase):
             self.backend.runtime_connect(self.request,True,expected_database=self.database,deadline=time.monotonic()+20)
         self.backend._sql.assert_called_once()
 
+    def test_close_database_revokes_connect_and_rejects_remaining_backends(self):
+        request = dict(self.request, maintenanceRole="fixture_maint")
+        self.backend.cluster_identity = "123456"
+        self.backend._sql = Mock(side_effect=[
+            json.dumps(dict(self.database, runtimeConnect=True, maintenanceConnect=True, backends=0, prepared=0)),
+            "",
+            json.dumps(dict(self.database, runtimeConnect=False, maintenanceConnect=False, backends=0, prepared=0)),
+        ])
+        closed = self.backend.close_database(request, expected_database=self.database, deadline=time.monotonic() + 20)
+        self.assertFalse(closed["runtimeConnect"])
+        self.assertFalse(closed["maintenanceConnect"])
+        self.assertEqual(0, closed["backends"])
+        self.assertIn("REVOKE CONNECT ON DATABASE", self.backend._sql.call_args_list[1].args[1])
+
+        # revoke=False, require_closed=False (dry_run)はREVOKE SQLを発行せず読み取り観測のみ行う。
+        self.backend._sql = Mock(return_value=json.dumps(
+            dict(self.database, runtimeConnect=True, maintenanceConnect=False, backends=0, prepared=0)))
+        observed = self.backend.close_database(request, expected_database=self.database, deadline=time.monotonic() + 20,
+                                               revoke=False, require_closed=False)
+        self.assertTrue(observed["runtimeConnect"])
+        self.backend._sql.assert_called_once()
+
+        # revoke=False, require_closed=True (restore直前再確認)は閉門再開放を拒否する。
+        self.backend._sql = Mock(return_value=json.dumps(
+            dict(self.database, runtimeConnect=True, maintenanceConnect=False, backends=0, prepared=0)))
+        with self.assertRaisesRegex(ContractError, "閉門"):
+            self.backend.close_database(request, expected_database=self.database, deadline=time.monotonic() + 20,
+                                        revoke=False, require_closed=True)
+        self.backend._sql.assert_called_once()
+
+        self.backend._sql = Mock(return_value=json.dumps(
+            dict(self.database, runtimeConnect=False, maintenanceConnect=False, backends=2, prepared=0)))
+        with self.assertRaisesRegex(ContractError, "backend"):
+            self.backend.close_database(request, expected_database=self.database, deadline=time.monotonic() + 20)
+
+        self.backend._sql = Mock(return_value=json.dumps(
+            dict(self.database, runtimeConnect=False, maintenanceConnect=False, backends=0, prepared=1)))
+        with self.assertRaisesRegex(ContractError, "2PC"):
+            self.backend.close_database(request, expected_database=self.database, deadline=time.monotonic() + 20)
+
+
+class AbnormalPrepareTests(RegistryFixture, unittest.TestCase):
+    setUp = PostgresqlRuntimeTests.setUp
+    prepare = PostgresqlRuntimeTests.prepare
+    row = PostgresqlRuntimeTests.row
+    adopted_restore_fixture = PostgresqlRuntimeTests.adopted_restore_fixture
+
+    def test_restore_prepare_allow_recovery_requires_recovery_required_and_completes_ready(self):
+        self.adopted_restore_fixture()
+        active = self.destination.parent.parent / "active.json"
+        old = self.destination.parent / "old-generation"
+        old.mkdir()
+        active.write_bytes(canonical(dict(version=1, generationId="old-generation", artifactId="a"*64)))
+        make_private(active)
+        self.token["expectedGeneration"] = self.payload["expectedGeneration"] = "old-generation"
+        journal = self.root / "manager/operations" / ("pg-" + self.request["operationId"])
+        receipt = json.loads((journal / "adopted-receipt.json").read_bytes())
+        receipt["token"] = deepcopy(self.token)
+        raw = canonical(receipt)
+        (journal / "adopted-receipt.json").write_bytes(raw)
+        with self.registry.transaction() as c:
+            row = c.execute("SELECT response FROM runtime_operations WHERE id=?", (self.request["operationId"],)).fetchone()
+            response = json.loads(row["response"]); response["receiptSha256"] = digest(raw)
+            fingerprint = digest(canonical(dict(requestSha256=digest((journal / "request.json").read_bytes()),
+                token=self.token, capacityConfirmationSha256=receipt["capacityConfirmationSha256"])))
+            c.execute("UPDATE runtime_operations SET response=?,fingerprint=? WHERE id=?", (json.dumps(response), fingerprint, self.request["operationId"]))
+            c.execute("UPDATE instances SET state='LEASED_STOPPED',pending=1,generation='old-generation',artifact=?,run_id='old-run' WHERE id='persistent-01'", ("a"*64,))
+        # allow_recovery=TrueでもLEASED_STOPPED+pending=1は拒否される。
+        with patch.object(self.registry.runtime, "_active_generation", return_value=old), \
+                self.assertRaises(ContractError):
+            self.pg.prepare(self.payload, self.prepare_id, initial_data={
+                "server.properties": b"level-name=world\nlevel-seed=123\n", "ops.json": b"[]"}, allow_recovery=True)
+        with self.registry.transaction() as c:
+            c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=1 WHERE id='persistent-01'")
+        with patch.object(self.registry.runtime, "_active_generation", return_value=old):
+            result = self.pg.prepare(self.payload, self.prepare_id, initial_data={
+                "server.properties": b"level-name=world\nlevel-seed=123\n", "ops.json": b"[]"}, allow_recovery=True)
+        self.assertTrue(result["prepared"])
+        self.assertEqual("READY", self.row()["state"])
+        self.assertEqual(0, self.row()["pending"])
+
 
 if __name__ == "__main__":
     unittest.main()

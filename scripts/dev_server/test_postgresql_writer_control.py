@@ -966,3 +966,30 @@ class WriterTests(RegistryFixture, unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(2, len(self.children))
         self.assertTrue(self.children[-1].lookup)
+
+    def test_multiple_completed_database_reservations_allow_open_and_lookup(self):
+        from . import test_postgresql_release as release_fixture
+        release_fixture.ReleaseTests.retained_database(self)
+        self.open()
+        original, req = self.host_request()
+        self.failure = "reply"
+        self.assertFalse(self.invoke("writer-io", dict(self.binding, request=req), original)["ok"])
+        self.failure = None
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+        attached = self.invoke("writer-open", dict(self.payload, intent="lookup", originalOperationId=original))
+        self.assertTrue(attached["ok"], attached)
+        lookup = self.invoke("writer-io", dict(self.binding, request=dict(action="host-lookup",
+            originalOperationId=original, requestJson=req["requestJson"])))
+        self.assertTrue(lookup["ok"], lookup)
+        self.assertEqual("COMPLETE", json.loads(lookup["result"]["lookupResponseJson"])["outcome"])
+        self.assertTrue(self.invoke("writer-close", dict(self.binding, drained=True, disconnected=True))["ok"])
+
+    def test_incomplete_extra_database_reservation_still_blocks_open(self):
+        from . import test_postgresql_release as release_fixture
+        journal = release_fixture.ReleaseTests.retained_database(self)
+        op = json.loads((journal / "request.json").read_bytes())["operationId"]
+        with self.registry.transaction() as c:
+            c.execute("UPDATE runtime_operations SET status='PENDING' WHERE id=?", (op,))
+        denied = self.invoke("writer-open", self.payload)
+        self.assertFalse(denied["ok"], denied)
+        self.assertEqual("WRITER_PENDING", denied["error"]["code"])

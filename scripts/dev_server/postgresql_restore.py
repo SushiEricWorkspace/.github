@@ -22,7 +22,7 @@ class PostgresqlRestore:
         self.before_adopt = before_adopt
         self.steps = (("restore", restore_media), ("contents", verify_contents), ("permissions", set_permissions))
 
-    def restore(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline):
+    def restore(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline, allow_recovery=False):
         request, metadata = allocation_request(request_raw)
         require(request["purpose"] == "RESTORE_EMPTY", "復元にはRESTORE_EMPTYが必要です")
         allocation = PostgresqlAllocation(self.registry, self.backend)
@@ -42,7 +42,8 @@ class PostgresqlRestore:
                         c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=MAX(pending,1) WHERE id=?", (token["instanceId"],))
                 raise
         with allocation.allocate(token, request_raw, capacity_raw, capacity_sha256,
-                capacity_approval=capacity_approval, deadline=deadline, confirm_adoption=confirm_adoption) as receipt:
+                capacity_approval=capacity_approval, deadline=deadline, confirm_adoption=confirm_adoption,
+                allow_recovery=allow_recovery) as receipt:
             original = deepcopy(receipt)
             journal = self.registry.root / "manager/operations" / ("pg-" + request["operationId"])
             reservation = json.loads(regular_bytes(journal / "reservation.json"))
@@ -61,7 +62,7 @@ class PostgresqlRestore:
                         and regular_bytes(journal / "capacity.json") == capacity_raw
                         and regular_bytes(journal / "receipt.json") == canonical(original), "復元の元原文が変更されました")
                 with self.registry.transaction(read_only=True) as c:
-                    allocation._row(c, token, reservation["row"])
+                    allocation._row(c, token, reservation["row"], allow_recovery=allow_recovery)
                     row = allocation._operation(c, request["operationId"], reservation["fingerprint"], "ALLOCATED", token, refs)
                     require(json.loads(row["response"])["receiptSha256"] == digest(canonical(original)), "元receipt参照が変更されました")
                 require(time.monotonic() < deadline, "復元の再照合後に期限を超過しました")

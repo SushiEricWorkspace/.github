@@ -84,7 +84,7 @@ class RuntimeControl:
         self._control_lock = threading.Lock()
         self._lock_deadline = threading.local()
 
-    def configure_postgresql(self, instance, backend, game_profile, *, capacity_approval, prepare_timeout_seconds):
+    def configure_postgresql(self, instance, backend, game_profile, *, capacity_approval, prepare_timeout_seconds, allow_recovery=False):
         """Pの独立設定をメモリへ登録する。未完了Hの回収はsingleton起動後に行う。"""
         from .postgresql_runtime import PostgresqlRuntime
         identifier(instance, "instanceId")
@@ -95,7 +95,10 @@ class RuntimeControl:
                 (instance,)).fetchone() is not None
             stopped = row["state"] in {"FREE", "READY", "LEASED_STOPPED"} or (
                 row["state"] == "RECOVERY_REQUIRED" and row["generation_bound"] and row["generation"] is not None)
-            require(recovery or stopped and not row["pending"]
+            restore_recovery = (allow_recovery and row["state"] == "RECOVERY_REQUIRED"
+                                and row["generation_bound"] and row["generation"] is not None
+                                and row["pending"] in (0, 1) and not row["writers"] and not row["children"])
+            require(recovery or restore_recovery or stopped and not row["pending"]
                     and not row["writers"] and not row["children"], "PROFILE_REQUIRED", "稼働中のPG設定を登録できません")
         require(instance not in self.postgresql,
                 "PROFILE_REQUIRED", "PG設定を稼働中又は重複登録できません")
@@ -302,9 +305,8 @@ class RuntimeControl:
 
     def _start_guard(self, connection, row):
         if row["id"] in self.postgresql:
-            require(not connection.execute("SELECT 1 FROM runtime_operations WHERE instance=? AND status!='COMPLETED'",
-                                           (row["id"],)).fetchone(),
-                    "RECOVERY_REQUIRED", "未照合のPG runtime操作があります")
+            from .postgresql_release import verify_superseded_operations
+            verify_superseded_operations(self.registry, connection, row)
 
     def execute(self, command, payload, *, operation_id, dry_run=False):
         identifier(operation_id, "operationId")
@@ -409,7 +411,14 @@ class RuntimeControl:
                 require(drainable or not calls, "WRITER_PENDING", "writer callが実行中です")
                 if command == "stop":
                     gate = _admission(connection, current)
-                    parent = connection.execute("SELECT id FROM runtime_operations WHERE instance=? AND command='stop' AND status!='COMPLETED'", (row["id"],)).fetchone()
+                    if row["id"] in self.postgresql and connection.execute(
+                            "SELECT 1 FROM runtime_operations WHERE instance=? AND command='stop' AND status='SUPERSEDED'", (row["id"],)).fetchone():
+                        from .postgresql_release import verify_superseded_operations
+                        superseded_ops = [dict(r) for r in connection.execute(
+                            "SELECT * FROM runtime_operations WHERE instance=? AND (status='COMPLETED' OR (command='stop' AND status='SUPERSEDED')) ORDER BY id",
+                            (row["id"],))]
+                        verify_superseded_operations(self.registry, connection, current, superseded_ops)
+                    parent = connection.execute("SELECT id FROM runtime_operations WHERE instance=? AND command='stop' AND status NOT IN ('COMPLETED','SUPERSEDED')", (row["id"],)).fetchone()
                     if session is not None and session.get("direct_stop"):
                         parent = connection.execute("SELECT id FROM runtime_operations WHERE id=? AND instance=? AND command='stop'", (session["stop_operation"], row["id"])).fetchone()
                     join_direct = bool(parent and session is not None and session.get("direct_stop")

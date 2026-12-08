@@ -596,9 +596,10 @@ class GenerationControl:
                 and self.registry.writer.summary(connection, row)["externalWritersVerified"]
                 and not connection.execute("SELECT 1 FROM writer_sessions WHERE instance=? AND pending!=0", (row["id"],)).fetchone()
                 and not connection.execute("SELECT 1 FROM reservations WHERE instance=?", (row["id"],)).fetchone()
-                and not connection.execute("SELECT 1 FROM runtime_operations WHERE instance=? AND status!='COMPLETED' AND id!=?", (row["id"], operation_id)).fetchone()
                 and not connection.execute("SELECT 1 FROM snapshot_operations WHERE instance=? AND status!='COMPLETED'", (row["id"],)).fetchone(),
                 "RECOVERY_REQUIRED", "未照合のwriter・child・操作・参照予約があります")
+        from .postgresql_release import verify_superseded_operations
+        verify_superseded_operations(self.registry, connection, row, ignore_id=operation_id)
 
     def _observe_endpoints(self, connection, row, run):
         actual = [dict(value) for value in connection.execute("SELECT * FROM endpoint_reservations WHERE instance=? OR run=?", (row["id"], row["run_id"]))]

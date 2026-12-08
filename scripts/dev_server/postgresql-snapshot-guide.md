@@ -83,7 +83,7 @@ Pは公開RestoreHost用のtarget/failed lookup、公開observeFailureの結果�
         "acceptEula": True,
     }, operation_id=operation_id)
 
-allocation_request_rawはpurpose=RESTORE_EMPTY、snapshotSha256は内側Data manifest hashです。operation_idはその割当UUIDと異なるIDを使います。外側manifestはRegistryの登録hashで検証し、内側pathは登録媒体のpostgresql/へ限定します。旧形式や別artifactへの変換、reset/templateはこの入口で行いません。元instanceはLEASED_STOPPED、全writer/child/待受予約が不在でなければ拒否します。既存activeがある場合、保持するfailed bindingとの完全一致を要求します。
+allocation_request_rawはpurpose=RESTORE_EMPTY、snapshotSha256は内側Data manifest hashです。operation_idはその割当UUIDと異なるIDを使います。外側manifestはRegistryの登録hashで検証し、内側pathは登録媒体のpostgresql/へ限定します。旧形式や別artifactへの変換、reset/templateはこの入口で行いません。空枠や通常停止枠ではLEASED_STOPPED・全writer/child/待受予約不在を要求します。既存PG世代が異常終了してRECOVERY_REQUIREDにある枠からのrestore/resetに限り、期限内同TOKEN・live M/H/child不在・全世代MのOS実終端（recorded_gone）・未完了操作が旧世代の失敗start/stop/mod-controlのみ・旧割当正本照合および旧DBのruntime/maintenance CONNECT閉門（dry-runは読取観測のみ）とpg_stat_activity残存backend・2PC 0件を割当前に確認して通過させます。既存activeがある場合、保持するfailed bindingとの完全一致を要求します。旧run_admissionのBLOCKED化、旧世代endpoint_reservations限定削除、旧失敗操作のSUPERSEDED化と一時予約削除は、親restore/resetの最終確定transaction内で原子的に行い、旧世代ディレクトリ・旧異常run記録・旧DB・永久DB予約は変更しません。
 
 1. 元lease/epoch/run/generation/artifactと登録媒体を確認し、原本snapshot・artifact・元/新generationを親操作で保持します。
 2. #148がcluster/DB/generationを予約し、template0の未初期化DB、閉じたgame CONNECT、限定owner/ACLを作って公開RestoreSessionを開きます。

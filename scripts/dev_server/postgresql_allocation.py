@@ -49,16 +49,17 @@ class PostgresqlAllocation:
     def __init__(self, registry, backend):
         self.registry, self.backend = registry, backend
 
-    def _row(self, connection, token, original=None):
+    def _row(self, connection, token, original=None, *, allow_recovery=False):
         fields(token, {"instanceId", "leaseId", "epoch", "expectedGeneration"})
         row = self.registry._instance(connection, token["instanceId"])
-        self.registry._token(row, token)
-        require(row["state"] == "LEASED_STOPPED" and not row["writers"] and not row["children"],
+        self.registry._token(row, token, allow_recovery=allow_recovery)
+        allowed_states = {"RECOVERY_REQUIRED"} if allow_recovery else {"LEASED_STOPPED"}
+        require(row["state"] in allowed_states and not row["writers"] and not row["children"],
                 "停止済み・writerなしの貸出が必要です")
         if original is not None:
             require(all(row[name] == original[name] for name in ("lease", "epoch", "generation", "run_id", "artifact")),
                     "割当前後でRegistry正本が変更されました")
-            require(row["pending"] == 1, "割当のpending正本が変更されました")
+            require(row["pending"] == original["pending"] + 1, "割当のpending正本が変更されました")
         return row
 
     def _operation(self, connection, operation, fingerprint, status, token, references):
@@ -75,7 +76,7 @@ class PostgresqlAllocation:
         return verify_capacity(raw, sha, operation=metadata, now_ms=int(time.time() * 1000), **approval)
 
     @contextmanager
-    def allocate(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline, confirm_adoption=None):
+    def allocate(self, token, request_raw, capacity_raw, capacity_sha256, *, capacity_approval, deadline, confirm_adoption=None, allow_recovery=False):
         """独立承認→Registry予約→DB作成→公開Data→前後照合→不変receipt。再試行しない。
 
         confirm_adoptionはRESTORE_EMPTY採用後、3予約を保持したまま最終receiptを確認する。
@@ -84,6 +85,7 @@ class PostgresqlAllocation:
         request, metadata = allocation_request(request_raw)
         token, approval = deepcopy(token), deepcopy(capacity_approval)
         require(confirm_adoption is None or request["purpose"] == "RESTORE_EMPTY", "採用確認はRESTORE_EMPTY専用です")
+        require(not allow_recovery or request["purpose"] == "RESTORE_EMPTY", "異常枠復旧の割当はRESTORE_EMPTY専用です")
         require(type(deadline) in (int, float) and math.isfinite(deadline) and time.monotonic() < deadline, "割当期限が必要です")
         self.backend.approve(request, metadata=metadata, capacity_hash=capacity_sha256,
                              data_roots=[self.registry.root, request["worldRoot"], request["ownershipDirectory"]], deadline=deadline)
@@ -104,8 +106,8 @@ class PostgresqlAllocation:
                                              capacityConfirmationSha256=capacity_sha256)))
         with self.registry.resource_use():
             with self.registry.transaction() as connection:
-                row = dict(self._row(connection, token))
-                require(not row["pending"], "未完了操作が残っています")
+                row = dict(self._row(connection, token, allow_recovery=allow_recovery))
+                require(row["pending"] in (0, 1) if allow_recovery else not row["pending"], "未完了操作が残っています")
                 require(not connection.execute("SELECT 1 FROM runtime_operations WHERE id=?", (operation,)).fetchone(),
                         "記録済みの割当は再実行できません")
                 require(not connection.execute("SELECT 1 FROM reservations WHERE reference IN (?,?,?)",
@@ -152,7 +154,7 @@ class PostgresqlAllocation:
                     raw = canonical(receipt)
                     storage.write(journal / "receipt.json", raw)
                     with self.registry.transaction() as connection:
-                        self._row(connection, token, row)
+                        self._row(connection, token, row, allow_recovery=allow_recovery)
                         self._operation(connection, operation, fingerprint, "PENDING", token, {cluster, database, generation})
                         connection.execute("UPDATE runtime_operations SET status='ALLOCATED',response=? WHERE id=?",
                             (canonical(dict(receiptSha256=digest(raw), journal=str(journal))).decode(), operation))
@@ -184,7 +186,7 @@ class PostgresqlAllocation:
                                             receiptFile="adopted-receipt.json")
                     # 最終readback用の参照だけを準備する。3予約とpendingはまだ解放しない。
                     with self.registry.transaction() as connection:
-                        self._row(connection, token, row)
+                        self._row(connection, token, row, allow_recovery=allow_recovery)
                         staged = self._operation(connection, operation, fingerprint, "ALLOCATED", token, {cluster, database, generation})
                         require(json.loads(staged["response"]) == response, "元のreceipt参照が変更されました")
                         connection.execute("UPDATE runtime_operations SET response=? WHERE id=?",
@@ -193,7 +195,7 @@ class PostgresqlAllocation:
                     if confirm_adoption is not None:
                         confirm_adoption()
                 with self.registry.transaction() as connection:
-                    self._row(connection, token, row)
+                    self._row(connection, token, row, allow_recovery=allow_recovery)
                     recorded = self._operation(connection, operation, fingerprint, "ALLOCATED", token, {cluster, database, generation})
                     require(json.loads(recorded["response"]) == response, "元のreceipt参照が変更されました")
                     require(time.monotonic() < deadline, "割当の正常確定前に期限を超過しました")
