@@ -558,3 +558,40 @@ class MediaRestoreTests(unittest.TestCase):
             self.assertEqual("OPEN", c.execute("SELECT gate FROM run_admission WHERE run='run-abnormal'").fetchone()[0])
             self.assertIsNotNone(c.execute("SELECT 1 FROM endpoint_reservations WHERE run='run-abnormal'").fetchone())
             self.assertEqual("RECOVERY_REQUIRED", c.execute("SELECT status FROM runtime_operations WHERE id='stop-abnormal'").fetchone()[0])
+
+    def test_reap_control_sockets_runs_only_after_recovering_commit_outside_lock(self):
+        # 非recoveringの通常restoreでは呼ばれない
+        with patch.object(self.registry.runtime, "reap_control_sockets") as reap:
+            result = self.run_restore()
+        self.assertTrue(result["restored"])
+        reap.assert_not_called()
+
+        # recoveringのdry_runでは呼ばれない
+        self.setUp()
+        self._setup_abnormal_generation()
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True), \
+                patch.object(self.registry.runtime, "reap_control_sockets") as reap:
+            preview = self.registry.execute("restore", self.payload, operation_id=self.operation, dry_run=True)
+        self.assertTrue(preview["dryRun"])
+        reap.assert_not_called()
+
+        # recovering確定後・PG lock解放後に1回だけ呼ばれ、例外が出ても確定済みrestoreを巻き戻さない
+        lock_free_at_reap = []
+        def failing_reap():
+            lock = self.registry.writer.postgresql.locks["persistent-01"]
+            acquired = lock.acquire(blocking=False)
+            if acquired:
+                lock.release()
+            lock_free_at_reap.append(acquired)
+            raise RuntimeError("reap failure after commit")
+        with patch("dev_server.postgresql_media_restore.runtime_process.recorded_gone", return_value=True), \
+                patch.object(self.registry.runtime, "reap_control_sockets", side_effect=failing_reap) as reap:
+            result = self.run_restore()
+        self.assertTrue(result["restored"])
+        self.assertEqual(1, reap.call_count)
+        self.assertEqual([True], lock_free_at_reap)
+        operation, reservations, instance = self.record()
+        self.assertEqual("COMPLETED", operation["status"])
+        self.assertEqual([], reservations)
+        self.assertEqual("READY", instance["state"])
+        self.assertEqual(0, instance["pending"])

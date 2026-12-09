@@ -251,6 +251,7 @@ class Registry:
                 connection.execute("UPDATE run_admission SET gate='BLOCKED',revision=revision+1 WHERE gate!='BLOCKED'")
                 connection.execute("UPDATE runtime_operations SET status='RECOVERY_REQUIRED' WHERE command='gametest' AND status='PENDING'")
             connection.execute("INSERT OR REPLACE INTO meta VALUES ('supervisorBoot',?)", (boot,))
+        self.runtime.reap_control_sockets()
         return boot
 
     def _instance(self, connection, instance_id):

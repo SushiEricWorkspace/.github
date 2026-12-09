@@ -13,11 +13,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from .build_inputs import digest
+from .build_inputs import canonical, digest
 from .local_ipc import make_private, UnixListener
+from .mod_control_transport import ModControlTransport
 from .registry import Registry, RegistryError
 from .runtime_control import RuntimeControl
 from .runtime_ports import instance_endpoints
+from . import runtime_process
 from .runtime_process import command_hash
 from .supervisor import dispatch, new_request
 from . import test_runtime_bundle as bundle_tests
@@ -118,9 +120,20 @@ class FakeAdapter:
             self.identity_fault(result)
         return result
 
+    def boot_id(self):
+        return BOOT_ID
+
     def recorded_members(self, creation, nonce):
         process = next(item for item in self.created if item.pid == creation["pid"])
         return process.members()
+
+    def recorded_gone(self, creation, expected, nonce):
+        if type(creation.get("pid")) is not int or creation["pid"] <= 0:
+            raise RegistryError("PROCESS_UNVERIFIED", "元processの開始記録が一致しません")
+        if expected is not None and expected.get("bootId") is not None and expected["bootId"] != self.boot_id():
+            return True
+        actual = self.identity(creation["pid"])
+        return (actual is None or expected is not None and actual != expected) and not self.recorded_members(creation, nonce)
 
     def sockets(self, pid):
         process = next(item for item in self.created if item.pid == pid)
@@ -135,7 +148,11 @@ class FakeManaged:
     def __init__(self, runtime):
         self.runtime = runtime
         self.sessions = {}
+        self.lock = threading.Lock()
         self.transport = SimpleNamespace(native=SimpleNamespace(transport='windows-pipe', host_boot=lambda: ('a' * 64, BOOT_ID)))
+
+    def owns_socket(self, path, info):
+        return False
 
     def approved(self, row, generation):
         pass
@@ -834,3 +851,508 @@ class RuntimeControlTests(RegistryFixture, unittest.TestCase):
             finally:
                 proceed.set()
             self.assertTrue(pending.result()["ok"])
+
+    def _stale_socket_descriptor(self, run, generation, sock, *, controller_pid=99999):
+        descriptor = {
+            "version": 1,
+            "purpose": "mod-control",
+            "descriptorId": "desc-" + run["nonce"],
+            "managementRoot": str(self.root),
+            "instanceId": run["instanceId"],
+            "leaseId": self.token["leaseId"],
+            "epoch": self.token["epoch"],
+            "generationId": run["generationId"],
+            "runtimeRunId": run["runId"],
+            "startNonce": run["nonce"],
+            "artifactId": run["artifactId"],
+            "runtimeManifestHash": run["manifestHash"],
+            "worldRoot": str(generation / "world"),
+            "shopDirectory": str(generation / "config/SushiEricServerMod/shop_data"),
+            "controller": {"hostHash": "a" * 64, "bootId": BOOT_ID, "pid": controller_pid, "startId": "ctrl-1"},
+            "endpoint": {"transport": "macos-unix", "address": str(sock)},
+        }
+        return canonical(descriptor)
+
+    def test_stale_control_socket_cleanup_and_c5_c6_guards(self):
+        generation = self.prepare()
+        started = self.start()
+        run_id = started["runId"]
+        process = self.adapter.created[0]
+        leaf = self.root / "manager/control" / run_id
+        sock = leaf / "mod-control.sock"
+        desc_path = leaf / "mod-control.json"
+        pg_path = leaf / "postgresql.json"
+        with self.registry.transaction() as connection:
+            run = json.loads(connection.execute("SELECT record FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+            raw_desc = self._stale_socket_descriptor(run, generation, sock)
+            desc_path.write_bytes(raw_desc)
+            pg_raw = b'{"binding":{"database":"db_gen1"}}\n'
+            pg_path.write_bytes(pg_raw)
+            connection.execute("UPDATE run_admission SET descriptor_hash=? WHERE run=?", (digest(raw_desc), run_id))
+        sock.write_bytes(b"")
+
+        original_lstat = Path.lstat
+        stat_overrides = {}
+        unlinked = []
+        fds = {}
+        next_fd = [1000]
+
+        def resolve_path(target, dir_fd=None):
+            if dir_fd is None:
+                return Path(target)
+            base, _ = fds[dir_fd]
+            return base / target
+
+        def stat_for(target):
+            real = original_lstat(target)
+            if target in stat_overrides:
+                return stat_overrides[target]
+            mode = 0o40700 if target.is_dir() else 0o100600
+            return SimpleNamespace(st_mode=mode, st_uid=17, st_dev=1, st_ino=real.st_ino,
+                                   st_size=real.st_size, st_nlink=1, st_file_attributes=0)
+
+        def fake_lstat(path):
+            real = original_lstat(path)
+            if path in stat_overrides:
+                return stat_overrides[path]
+            return real
+
+        def fake_open(target, flags, mode=0o777, *, dir_fd=None):
+            resolved = resolve_path(target, dir_fd)
+            info = stat_for(resolved)
+            if flags & 0x20000 and (info.st_mode & 0o170000) == 0o120000:
+                raise OSError("symlink")
+            if flags & 0x10000 and (info.st_mode & 0o170000) != 0o040000:
+                raise NotADirectoryError(str(resolved))
+            fd = next_fd[0]
+            next_fd[0] += 1
+            data = None if resolved.is_dir() else resolved.read_bytes()
+            fds[fd] = (resolved, [data, 0])
+            return fd
+
+        def fake_fstat(fd):
+            resolved, _ = fds[fd]
+            return stat_for(resolved)
+
+        def fake_stat(target, *, dir_fd=None, follow_symlinks=True):
+            return stat_for(resolve_path(target, dir_fd))
+
+        def fake_read(fd, size):
+            _, state = fds[fd]
+            data, pos = state
+            chunk = data[pos:pos + size]
+            state[1] = pos + len(chunk)
+            return chunk
+
+        def fake_close(fd):
+            fds.pop(fd, None)
+
+        def fake_unlink(target, *, dir_fd=None):
+            resolved = resolve_path(target, dir_fd)
+            unlinked.append(resolved)
+            resolved.unlink()
+
+        fake_os = SimpleNamespace(
+            name="posix",
+            O_RDONLY=0,
+            O_DIRECTORY=0x10000,
+            O_NOFOLLOW=0x20000,
+            getuid=lambda: 17,
+            scandir=os.scandir,
+            open=fake_open,
+            fstat=fake_fstat,
+            stat=fake_stat,
+            read=fake_read,
+            close=fake_close,
+            unlink=fake_unlink,
+            fsync=lambda fd: None,
+        )
+
+        sock_info = SimpleNamespace(st_mode=0o140600, st_uid=17, st_dev=1, st_ino=9001,
+                                    st_size=0, st_nlink=1, st_file_attributes=0)
+        stat_overrides[sock] = sock_info
+
+        # P再起動相当の新規Registry/RuntimeControl（sessions空）
+        restarted = Registry(self.root, clock=lambda: self.now)
+        restarted.runtime = RuntimeControl(restarted, process_adapter=self.adapter)
+        restarted.runtime.managed = FakeManaged(restarted.runtime)
+
+        with patch("dev_server.runtime_control.os", fake_os), patch.object(Path, "lstat", fake_lstat):
+            # 正例: 終端確認済み旧runは_space()（unlink=False）で削除せず通過（修正前はOSErrorで失敗）
+            process.exit_code = -9
+            restarted.runtime._space()
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+
+            # 負例1: 旧M生存中はunlinkせず_space()でOSError拒否
+            process.exit_code = None
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+            with self.assertRaises(OSError):
+                restarted.runtime._space()
+
+            # 負例1b: 旧M終了済みでもownerGroup子プロセス残存中はunlinkせず拒否
+            process.exit_code = -9
+            process.children = [22001]
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+            with self.assertRaises(OSError):
+                restarted.runtime._space()
+            process.children = []
+
+            # 既存保持整合: 現ManagedRuntime.sessionsに保持中の異常slotはunlink/closeしない
+            closed_endpoint = []
+            restarted.runtime.managed.sessions["persistent-01"] = {
+                "run": run_id,
+                "endpoint": SimpleNamespace(listener=None, close=lambda *a: closed_endpoint.append(a)),
+            }
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertEqual([], closed_endpoint)
+            self.assertTrue(sock.exists())
+            restarted.runtime.managed.sessions.clear()
+
+            # 正例: refresh()でmod-control.sockのみunlinkし証拠ファイル・runsは不変
+            restarted.runtime.refresh()
+            self.assertEqual([sock], unlinked)
+            self.assertFalse(sock.exists())
+            self.assertEqual(raw_desc, desc_path.read_bytes())
+            self.assertEqual(pg_raw, pg_path.read_bytes())
+            with restarted.transaction(read_only=True) as connection:
+                saved_run = json.loads(connection.execute("SELECT record FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+            self.assertFalse(saved_run["runtimeSaveCompleted"])
+            self.assertFalse(saved_run["jvmAndChildrenExited"])
+
+            # 正例: begin_supervision()でもmod-control.sockのみunlink
+            sock.write_bytes(b"")
+            unlinked.clear()
+            restarted.begin_supervision()
+            self.assertEqual([sock], unlinked)
+            self.assertFalse(sock.exists())
+            self.assertEqual(raw_desc, desc_path.read_bytes())
+
+            # 負例2: runs未登録runId・別パスsocketはunlinkせずOSError拒否
+            unknown_leaf = self.root / "manager/control/run-00000000000000000000000000000000"
+            unknown_leaf.mkdir(parents=True)
+            unknown_sock = unknown_leaf / "mod-control.sock"
+            unknown_sock.write_bytes(b"")
+            stat_overrides[unknown_sock] = SimpleNamespace(st_mode=0o140600, st_uid=17, st_dev=1, st_ino=9002,
+                                                           st_size=0, st_nlink=1, st_file_attributes=0)
+            unlinked.clear()
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertTrue(unknown_sock.exists())
+            with self.assertRaises(OSError):
+                restarted.runtime._space()
+            unknown_sock.unlink()
+            stat_overrides.pop(unknown_sock)
+
+            other_sock = self.root / "instances/unknown.sock"
+            other_sock.write_bytes(b"")
+            stat_overrides[other_sock] = SimpleNamespace(st_mode=0o140600, st_uid=17, st_dev=1, st_ino=9003,
+                                                         st_size=0, st_nlink=1, st_file_attributes=0)
+            with self.assertRaises(OSError):
+                restarted.runtime._space()
+            other_sock.unlink()
+            stat_overrides.pop(other_sock)
+
+            # 負例3: 登録済みrunId配下でソケット権限0666・別UID・通常ファイル・symlink差替えはIPC_UNVERIFIED
+            sock.write_bytes(b"")
+            for bad_mode, bad_uid in ((0o140666, 17), (0o140600, 18), (0o100600, 17), (0o120600, 17)):
+                stat_overrides[sock] = SimpleNamespace(st_mode=bad_mode, st_uid=bad_uid, st_dev=1, st_ino=9001,
+                                                       st_size=0, st_nlink=1, st_file_attributes=0)
+                unlinked.clear()
+                restarted.runtime.reap_control_sockets()
+                self.assertEqual([], unlinked)
+                self.assertTrue(sock.exists())
+                self.assert_code("IPC_UNVERIFIED", restarted.runtime._space)
+
+            # 負例4: mod-control.json hash不一致はunlinkせずIPC_UNVERIFIED
+            stat_overrides[sock] = sock_info
+            desc_path.write_bytes(raw_desc[:-1] + b" ")
+            unlinked.clear()
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+            self.assert_code("IPC_UNVERIFIED", restarted.runtime._space)
+            desc_path.write_bytes(raw_desc)
+
+            # 負例5: 親directory（権限/symlink）とmod-control.json（symlink/hardlink/権限）
+            for bad_target, bad_stat, space_is_oserror in (
+                (self.root / "manager/control", SimpleNamespace(st_mode=0o40755, st_uid=17, st_dev=1, st_ino=9010, st_size=0, st_nlink=1, st_file_attributes=0), False),
+                (leaf, SimpleNamespace(st_mode=0o120700, st_uid=17, st_dev=1, st_ino=9011, st_size=0, st_nlink=1, st_file_attributes=0), True),
+                (desc_path, SimpleNamespace(st_mode=0o120600, st_uid=17, st_dev=1, st_ino=9012, st_size=len(raw_desc), st_nlink=1, st_file_attributes=0), True),
+                (desc_path, SimpleNamespace(st_mode=0o100600, st_uid=17, st_dev=1, st_ino=9013, st_size=len(raw_desc), st_nlink=2, st_file_attributes=0), False),
+                (desc_path, SimpleNamespace(st_mode=0o100644, st_uid=17, st_dev=1, st_ino=9014, st_size=len(raw_desc), st_nlink=1, st_file_attributes=0), False),
+            ):
+                stat_overrides[bad_target] = bad_stat
+                unlinked.clear()
+                restarted.runtime.reap_control_sockets()
+                self.assertEqual([], unlinked)
+                self.assertTrue(sock.exists())
+                self.assert_code("IPC_UNVERIFIED", lambda: restarted.runtime._stale_control_socket(sock, sock_info, unlink=False))
+                if space_is_oserror:
+                    with self.assertRaises((OSError, RegistryError)) as space_error:
+                        restarted.runtime._space()
+                    if isinstance(space_error.exception, RegistryError):
+                        self.assertEqual("IPC_UNVERIFIED", space_error.exception.code)
+                else:
+                    self.assert_code("IPC_UNVERIFIED", restarted.runtime._space)
+                stat_overrides.pop(bad_target)
+
+            # TOCTOU: unlink直前の再statでinode差替えを検出したらIPC_UNVERIFIEDでunlinkしない
+            stat_calls = [0]
+            base_stat = fake_os.stat
+            def swapped_on_second_stat(target, *, dir_fd=None, follow_symlinks=True):
+                result = base_stat(target, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+                if target == "mod-control.sock":
+                    stat_calls[0] += 1
+                    if stat_calls[0] >= 2:
+                        return SimpleNamespace(st_mode=0o140600, st_uid=17, st_dev=1, st_ino=9999,
+                                               st_size=0, st_nlink=1, st_file_attributes=0)
+                return result
+            fake_os.stat = swapped_on_second_stat
+            unlinked.clear()
+            self.assert_code("IPC_UNVERIFIED", lambda: restarted.runtime._stale_control_socket(sock, sock_info, unlink=True))
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+            fake_os.stat = base_stat
+
+            # 並列競合: _space()のlstat時点でmod-control.sockが消えていても走査継続する
+            def vanished_lstat(path):
+                if path == sock:
+                    raise FileNotFoundError(str(path))
+                return fake_lstat(path)
+            with patch.object(Path, "lstat", vanished_lstat):
+                restarted.runtime._space()
+
+    def test_stale_control_socket_precreate_boot_id_case_and_not_created(self):
+        generation = self.prepare()
+        started = self.start()
+        run_id = started["runId"]
+        ctrl_process = self.adapter.created[0]
+        leaf = self.root / "manager/control" / run_id
+        sock = leaf / "mod-control.sock"
+        desc_path = leaf / "mod-control.json"
+
+        # P1: creation is None、controller生存中、bootIdが大文字/小文字差のある同一UUID
+        mixed_boot = "00000000-0000-4000-8000-abcdef000001"
+        ctrl_process.identity["bootId"] = mixed_boot
+        self.adapter.boot_id = lambda: mixed_boot
+        with self.registry.transaction() as connection:
+            run = json.loads(connection.execute("SELECT record FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+            run.pop("creation", None)
+            run["identity"] = None
+            raw_desc = self._stale_socket_descriptor(run, generation, sock, controller_pid=ctrl_process.pid)
+            desc_obj = json.loads(raw_desc)
+            desc_obj["controller"]["bootId"] = mixed_boot.upper()
+            desc_obj["controller"]["startId"] = ctrl_process.identity["startId"]
+            raw_desc = canonical(desc_obj)
+            desc_path.write_bytes(raw_desc)
+            connection.execute("UPDATE runs SET record=? WHERE id=?", (json.dumps(run), run_id))
+            connection.execute("UPDATE run_admission SET gate='CLOSED', descriptor_hash=? WHERE run=?",
+                               (digest(raw_desc), run_id))
+            connection.execute("UPDATE runtime_operations SET status='PENDING' WHERE id=?", (run["startOperationId"],))
+        sock.write_bytes(b"")
+
+        original_lstat = Path.lstat
+        sock_info = SimpleNamespace(st_mode=0o140600, st_uid=17, st_dev=1, st_ino=9101,
+                                    st_size=0, st_nlink=1, st_file_attributes=0)
+        unlinked = []
+        fds = {}
+        next_fd = [2000]
+
+        def resolve_path(target, dir_fd=None):
+            return Path(target) if dir_fd is None else fds[dir_fd][0] / target
+
+        def stat_for(target):
+            real = original_lstat(target)
+            if target == sock:
+                return sock_info
+            return SimpleNamespace(st_mode=0o40700 if target.is_dir() else 0o100600, st_uid=17, st_dev=1,
+                                   st_ino=real.st_ino, st_size=real.st_size, st_nlink=1, st_file_attributes=0)
+
+        def fake_lstat(path):
+            real = original_lstat(path)
+            return sock_info if path == sock else real
+
+        def fake_open(target, flags, mode=0o777, *, dir_fd=None):
+            resolved = resolve_path(target, dir_fd)
+            fd = next_fd[0]
+            next_fd[0] += 1
+            fds[fd] = (resolved, [None if resolved.is_dir() else resolved.read_bytes(), 0])
+            return fd
+
+        def fake_read(fd, size):
+            _, state = fds[fd]
+            chunk = state[0][state[1]:state[1] + size]
+            state[1] += len(chunk)
+            return chunk
+
+        def fake_unlink(target, *, dir_fd=None):
+            resolved = resolve_path(target, dir_fd)
+            unlinked.append(resolved)
+            resolved.unlink()
+
+        fake_os = SimpleNamespace(
+            name="posix", O_RDONLY=0, O_DIRECTORY=0x10000, O_NOFOLLOW=0x20000,
+            getuid=lambda: 17, scandir=os.scandir, open=fake_open,
+            fstat=lambda fd: stat_for(fds[fd][0]),
+            stat=lambda target, *, dir_fd=None, follow_symlinks=True: stat_for(resolve_path(target, dir_fd)),
+            read=fake_read, close=lambda fd: fds.pop(fd, None), unlink=fake_unlink, fsync=lambda fd: None,
+        )
+
+        restarted = Registry(self.root, clock=lambda: self.now)
+        restarted.runtime = RuntimeControl(restarted, process_adapter=self.adapter)
+        restarted.runtime.managed = FakeManaged(restarted.runtime)
+
+        with patch("dev_server.runtime_control.os", fake_os), patch.object(Path, "lstat", fake_lstat):
+            # P1: controller生存中はbootId大小文字差があってもunlinkせず_space()でOSError拒否
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([], unlinked)
+            self.assertTrue(sock.exists())
+            with self.assertRaises(OSError):
+                restarted.runtime._space()
+
+            # P2-1: creation={"pid": None, "stage": "NOT_CREATED", "ownerGroup": None} + gate=BLOCKED は後始末可能
+            with restarted.transaction() as connection:
+                run["creation"] = {"pid": None, "stage": "NOT_CREATED", "ownerGroup": None}
+                connection.execute("UPDATE runs SET record=? WHERE id=?", (json.dumps(run), run_id))
+                connection.execute("UPDATE run_admission SET gate='BLOCKED' WHERE run=?", (run_id,))
+            restarted.runtime._space()
+            self.assertEqual([], unlinked)
+            restarted.runtime.reap_control_sockets()
+            self.assertEqual([sock], unlinked)
+            self.assertFalse(sock.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS実AF_UNIX socketと実子プロセスSIGKILLの検証")
+    def test_macos_real_unix_socket_sigkill_cleanup_and_restart(self):
+        import signal
+        import subprocess
+        import uuid
+
+        generation = self.prepare()
+        second_token = self.acquire("persistent-02", "acquire-second-mac")
+        second_prepare = dict(second_token, artifactId=self.artifact,
+                              generationId="00000000-0000-4000-8000-000000000002", seed=17, acceptEula=True)
+        self.command("prepare", second_prepare, "prepare-second-mac")
+        second_token["expectedGeneration"] = second_prepare["generationId"]
+
+        nonce = uuid.uuid4().hex
+        run_id = "run-" + nonce
+        leaf = self.root / "manager/control" / run_id
+        sock = leaf / "mod-control.sock"
+        desc_path = leaf / "mod-control.json"
+        diagnostics = self.root / "instances/persistent-01/diagnostics" / run_id
+        diagnostics.mkdir(parents=True)
+        make_private(diagnostics, directory=True)
+
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(generation),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
+        child_identity = runtime_process.identity(child.pid)
+        self.assertIsNotNone(child_identity)
+        creation = {"pid": child.pid, "ownerGroup": child.pid, "stage": "RUNNING"}
+        run = {
+            "runId": run_id,
+            "instanceId": "persistent-01",
+            "generationId": self.prepare_payload["generationId"],
+            "startOperationId": "start-mac-sigkill",
+            "startRequestHash": "0" * 64,
+            "artifactId": self.artifact,
+            "nonce": nonce,
+            "creation": creation,
+            "identity": child_identity,
+            "proofPath": str(diagnostics / "proof.json"),
+            "cwd": str(generation.resolve()),
+            "manifestHash": digest((generation / "runtime/runtime.json").read_bytes()),
+            "endpoints": instance_endpoints(self.inventory["instances"][0]),
+            "stopRequested": False,
+            "jvmAndChildrenExited": False,
+            "runtimeSaveCompleted": False,
+        }
+        from .mod_control_runtime import process_identity
+        transport = ModControlTransport(["persistent-01"], wire_version=3)
+        controller = process_identity(transport.native, runtime_process, os.getpid())
+        descriptor = {
+            "version": 1,
+            "purpose": "mod-control",
+            "descriptorId": uuid.uuid4().hex,
+            "managementRoot": str(self.root),
+            "instanceId": "persistent-01",
+            "leaseId": self.token["leaseId"],
+            "epoch": self.token["epoch"],
+            "generationId": self.prepare_payload["generationId"],
+            "runtimeRunId": run_id,
+            "startNonce": nonce,
+            "artifactId": self.artifact,
+            "runtimeManifestHash": run["manifestHash"],
+            "worldRoot": str(generation / "world"),
+            "shopDirectory": str(generation / "config/SushiEricServerMod/shop_data"),
+            "controller": controller,
+            "endpoint": {"transport": "macos-unix", "address": str(sock)},
+        }
+        raw_desc = canonical(descriptor)
+        context = {k: descriptor[k] for k in ("managementRoot", "instanceId", "leaseId", "epoch",
+                                              "generationId", "runtimeRunId", "controller")}
+        context["descriptorSha256"] = digest(raw_desc)
+        endpoint = transport.create(context, raw_desc)
+        # 異常終了相当: listenerをunlinkせずsocket fdだけ閉じて実AF_UNIXソケットを残す
+        endpoint.listener.stream.close()
+        endpoint.pin.close()
+        endpoint.controller.close()
+        self.assertTrue(sock.exists())
+
+        with self.registry.transaction() as connection:
+            connection.execute("INSERT INTO runtime_operations VALUES (?,?,?,?,?,?)",
+                               ("start-mac-sigkill", "0" * 64, "start", "persistent-01", "RECOVERY_REQUIRED", "{}"))
+            connection.execute("INSERT INTO runs VALUES (?,?,?,?)",
+                               (run_id, "persistent-01", run["generationId"], json.dumps(run)))
+            connection.execute("INSERT INTO run_admission VALUES (?,?,?,?,?,?,'BLOCKED',1,?,?)",
+                               (run_id, "persistent-01", self.token["leaseId"], self.token["epoch"],
+                                run["generationId"], nonce, digest(raw_desc), "start-mac-sigkill"))
+            connection.execute("UPDATE instances SET state='RECOVERY_REQUIRED', run_id=? WHERE id='persistent-01'", (run_id,))
+
+        desc_before = desc_path.read_bytes()
+        desc_stat_before = desc_path.lstat()
+
+        # 子プロセス生存中は_space()が拒否する
+        restarted = Registry(self.root, clock=lambda: self.now)
+        with self.assertRaises(OSError):
+            restarted.runtime._space()
+
+        # SIGKILLで異常終了させる
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+
+        # 1. dry_run相当の_space()はunlinkせずに通過（修正前はOSErrorで失敗）
+        restarted.runtime._space()
+        self.assertTrue(sock.exists())
+
+        # 2. begin_supervision()で実mod-control.sockのみunlinkし証拠は不変
+        restarted.begin_supervision()
+        self.assertFalse(sock.exists())
+        self.assertEqual(desc_before, desc_path.read_bytes())
+        desc_stat_after = desc_path.lstat()
+        self.assertEqual((desc_stat_before.st_dev, desc_stat_before.st_ino),
+                         (desc_stat_after.st_dev, desc_stat_after.st_ino))
+        with restarted.transaction(read_only=True) as connection:
+            saved_run = json.loads(connection.execute("SELECT record FROM runs WHERE id=?", (run_id,)).fetchone()[0])
+        self.assertFalse(saved_run["runtimeSaveCompleted"])
+        self.assertFalse(saved_run["jvmAndChildrenExited"])
+
+        # 3. 別枠の復旧後startが成功する
+        restarted.runtime = RuntimeControl(restarted, process_adapter=self.adapter)
+        restarted.runtime.managed = FakeManaged(restarted.runtime)
+        with restarted.transaction() as connection:
+            connection.execute("UPDATE instances SET state='LEASED_STOPPED' WHERE id='persistent-02'")
+        result = restarted.execute("start", dict(second_token, timeoutSeconds=2), operation_id="start-second-after-reap")
+        self.assertTrue(result["running"])
