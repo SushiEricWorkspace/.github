@@ -388,6 +388,7 @@ leaf/補助file/tmpは所有Mと当runのnative資源・保存/停止処理が�
 transport closeやACK、timeout、期限切れだけから削除を許可しません。失敗・終端/close不明時は
 当ownerが入力・原応答・予約と未終端資源を保全し、新runへ使い回しません。
 削除は別の明示cleanup/GCで、同root/run/owner・M/利用者の終端・資源解放・保存/参照の完了を確認して判断します。
+例外として、macOSで異常終了した旧runが残した一時待受ノード`mod-control.sock`単体は、Registry正本・不変descriptor・旧Mおよび所有グループのOS実終端を確認した上でSupervisorがunlinkし、`mod-control.json`や補助file等の証拠はそのまま保全します。
 この仕様はcleanupの自動実行や、正常保存停止の実装完了を意味しません。
 
 ### ACKと通常readyの順序

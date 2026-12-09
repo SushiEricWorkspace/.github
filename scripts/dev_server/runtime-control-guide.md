@@ -11,6 +11,7 @@ prepareは空枠だけが対象です。既存データ・世代・未完了操�
 固定bundleのCOMPLETE、ファイル集合/サイズ/hash、data-layoutを検証し、
 quotaBytes/reserveBytesと実空き容量を確認します。二枠の配備コピーはdeployment lockで直列化します。
 macOSの管理IPC socketだけは、固定パス・socket型・所有UID・600権限と親のprivate権限を検証して容量走査から除外します。
+異常終了した旧runが残した`manager/control/<runId>/mod-control.sock`は、Registry正本・不変`mod-control.json`・旧Mと所有グループのOS実終端を照合し、非dry-runの監督開始・状態更新・異常枠PG restore/reset確定時に`mod-control.sock`のみ後始末します（同directory内の証拠ファイルは保持し、dry-runおよび容量走査では削除せず照合のみ行います）。
 他の特殊ファイル・リンクは許可しません。
 
 payloadは次の項目すべてを指定し、未知項目を許可しません。

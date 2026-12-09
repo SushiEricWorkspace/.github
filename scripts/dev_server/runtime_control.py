@@ -17,6 +17,7 @@ from .registry import RegistryError, fields, identifier, require, ttl
 from .runtime_bundle import launch_command, verify_bundle, require_data_generation
 from .runtime_ports import instance_endpoints, reserve, prebind, require_listeners, socket_keys
 from . import runtime_process, runtime_rcon
+from . import mod_control_wire
 from .mod_control_startup import _admission, _change, _Startup
 
 TOKEN = {"instanceId", "leaseId", "epoch", "expectedGeneration"}
@@ -199,9 +200,17 @@ class RuntimeControl:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     path = Path(entry.path)
-                    info = path.lstat()
-                    if os.name != "nt" and stat.S_ISSOCK(info.st_mode) and path.name == "mod-control.sock" and self.managed is not None:
-                        if self.managed.owns_socket(path, info):
+                    try:
+                        info = path.lstat()
+                    except FileNotFoundError:
+                        if os.name != "nt" and path.name == "mod-control.sock":
+                            continue
+                        raise
+                    if os.name != "nt" and path.name == "mod-control.sock":
+                        if self.managed is not None and self.managed.owns_socket(path, info):
+                            require(stat.S_ISSOCK(info.st_mode), "IPC_UNVERIFIED", "所有control socket実体がsocketではありません")
+                            continue
+                        if self._stale_control_socket(path, info, unlink=False):
                             continue
                     if os.name != "nt" and path == self.registry.root / "manager/supervisor.sock":
                         require_private(directory, directory=True)
@@ -1032,6 +1041,170 @@ class RuntimeControl:
             actual = [item for item in actual if socket_keys([item]) == socket_keys(list(endpoints.values()))]
         require_listeners(endpoints, listeners, actual)
 
+    def _stale_control_socket(self, path: Path, info, *, unlink: bool = False) -> bool:
+        """終端確認済みの自己所有旧runソケットだけを検証し、要求時のみunlinkする。"""
+        if os.name == "nt":
+            return False
+        if path.name != "mod-control.sock" or path.parent.parent != self.registry.root / "manager" / "control":
+            return False
+        run_id = path.parent.name
+        try:
+            identifier(run_id, "runId")
+        except RegistryError:
+            return False
+        if self.managed is not None:
+            with self.managed.lock:
+                if any(session.get("run") == run_id for session in self.managed.sessions.values()):
+                    return False
+        if run_id in self.processes or run_id in self.game_processes:
+            return False
+        with self.registry.transaction(read_only=True) as connection:
+            run_row = connection.execute("SELECT instance, generation, record FROM runs WHERE id=?", (run_id,)).fetchone()
+            if run_row is None:
+                return False
+            admission = connection.execute("SELECT * FROM run_admission WHERE run=?", (run_id,)).fetchone()
+            run = json.loads(run_row["record"])
+            if run.get("kind") == "gametest":
+                return False
+            op_row = None
+            if admission is not None:
+                op_row = connection.execute(
+                    "SELECT status FROM runtime_operations WHERE id=?", (admission["start_operation"],)).fetchone()
+        require(admission is not None
+                and run_row["instance"] == run["instanceId"] == admission["instance"]
+                and run_row["generation"] == run["generationId"] == admission["generation"]
+                and admission["nonce"] == run["nonce"]
+                and admission["start_operation"] == run["startOperationId"],
+                "IPC_UNVERIFIED", "旧run受付正本が一致しません")
+        uid = os.getuid()
+        with ExitStack() as stack:
+            try:
+                fd = os.open(self.registry.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                st = os.fstat(fd)
+                require(stat.S_ISDIR(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700,
+                        "IPC_UNVERIFIED", "管理rootの権限が一致しません")
+                for name in ("manager", "control", run_id):
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    stack.callback(os.close, fd)
+                    st = os.fstat(fd)
+                    require(stat.S_ISDIR(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700,
+                            "IPC_UNVERIFIED", "control親directoryの権限が一致しません")
+                leaf_fd = fd
+                try:
+                    sock_info = os.stat("mod-control.sock", dir_fd=leaf_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return True
+                require(stat.S_ISSOCK(info.st_mode) and stat.S_ISSOCK(sock_info.st_mode)
+                        and sock_info.st_uid == uid and stat.S_IMODE(sock_info.st_mode) == 0o600
+                        and (sock_info.st_dev, sock_info.st_ino) == (info.st_dev, info.st_ino),
+                        "IPC_UNVERIFIED", "旧control socketの実体・所有権が一致しません")
+                desc_fd = os.open("mod-control.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=leaf_fd)
+                stack.callback(os.close, desc_fd)
+                desc_before = os.fstat(desc_fd)
+                require(stat.S_ISREG(desc_before.st_mode) and desc_before.st_nlink == 1
+                        and desc_before.st_uid == uid and stat.S_IMODE(desc_before.st_mode) == 0o600
+                        and 0 < desc_before.st_size <= mod_control_wire.MAX_FRAME - 4,
+                        "IPC_UNVERIFIED", "旧mod-control.jsonの実体・所有権が一致しません")
+                raw = bytearray()
+                while len(raw) <= desc_before.st_size:
+                    chunk = os.read(desc_fd, desc_before.st_size + 1 - len(raw))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                desc_after = os.fstat(desc_fd)
+            except OSError as error:
+                raise RegistryError("IPC_UNVERIFIED", "旧control資源の実体・親階層を検証できません") from error
+            require(len(raw) == desc_before.st_size
+                    and (desc_before.st_dev, desc_before.st_ino, desc_before.st_size,
+                         desc_before.st_uid, desc_before.st_mode, desc_before.st_nlink)
+                    == (desc_after.st_dev, desc_after.st_ino, desc_after.st_size,
+                        desc_after.st_uid, desc_after.st_mode, desc_after.st_nlink),
+                    "IPC_UNVERIFIED", "旧mod-control.jsonが読取中に変化しました")
+            raw_bytes = bytes(raw)
+            if admission["descriptor_hash"] is not None:
+                require(digest(raw_bytes) == admission["descriptor_hash"],
+                        "IPC_UNVERIFIED", "旧mod-control.jsonのhashが正本と一致しません")
+            try:
+                descriptor = decode(raw_bytes)
+                mod_control_wire._identity(descriptor.get("controller"))
+            except (ValueError, UnicodeDecodeError) as error:
+                raise RegistryError("IPC_UNVERIFIED", "旧mod-control.jsonの形式が不正です") from error
+            require(
+                descriptor.get("purpose") == "mod-control"
+                and descriptor.get("managementRoot") == str(self.registry.root)
+                and descriptor.get("runtimeRunId") == run_id
+                and descriptor.get("instanceId") == run["instanceId"]
+                and descriptor.get("leaseId") == admission["lease"]
+                and type(descriptor.get("epoch")) is int and descriptor["epoch"] == admission["epoch"]
+                and descriptor.get("generationId") == run["generationId"]
+                and descriptor.get("startNonce") == run["nonce"]
+                and descriptor.get("artifactId") == run["artifactId"]
+                and descriptor.get("runtimeManifestHash") == run["manifestHash"]
+                and descriptor.get("endpoint") == {"transport": "macos-unix", "address": str(path)},
+                "IPC_UNVERIFIED", "旧mod-control.jsonの束縛値が正本と一致しません")
+            creation = run.get("creation")
+            not_created = (
+                creation is None
+                or (creation.get("pid") is None and creation.get("stage") == "NOT_CREATED"
+                    and creation.get("ownerGroup") is None)
+            )
+            if not not_created:
+                if not self.process_adapter.recorded_gone(creation, run.get("identity"), run["nonce"]):
+                    return False
+            else:
+                controller = descriptor["controller"]
+                if controller["bootId"].lower() != self.process_adapter.boot_id().lower():
+                    controller_gone = True
+                else:
+                    actual_ctrl = self.process_adapter.identity(controller["pid"])
+                    controller_gone = (
+                        actual_ctrl is None
+                        or actual_ctrl.get("startId") != controller["startId"]
+                        or str(actual_ctrl.get("bootId", "")).lower() != controller["bootId"].lower()
+                    )
+                if not (admission["gate"] == "BLOCKED"
+                        or (op_row is not None and op_row["status"] in {"RECOVERY_REQUIRED", "SUPERSEDED"})
+                        or controller_gone):
+                    return False
+            if unlink:
+                try:
+                    again = os.stat("mod-control.sock", dir_fd=leaf_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return True
+                except OSError as error:
+                    raise RegistryError("IPC_UNVERIFIED", "削除直前に旧control socketを再検証できません") from error
+                require(stat.S_ISSOCK(again.st_mode) and again.st_uid == uid
+                        and stat.S_IMODE(again.st_mode) == 0o600
+                        and (again.st_dev, again.st_ino) == (info.st_dev, info.st_ino),
+                        "IPC_UNVERIFIED", "削除直前に旧control socket実体が変化しました")
+                try:
+                    os.unlink("mod-control.sock", dir_fd=leaf_fd)
+                except FileNotFoundError:
+                    pass
+                os.fsync(leaf_fd)
+        return True
+
+    def reap_control_sockets(self) -> None:
+        """終端確認済みの旧runが残したmod-control.sockだけを安全に後始末する。"""
+        if os.name == "nt":
+            return
+        control = self.registry.root / "manager" / "control"
+        try:
+            with os.scandir(control) as entries:
+                candidates = [Path(entry.path) / "mod-control.sock" for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            return
+        for sock in candidates:
+            try:
+                info = sock.lstat()
+            except OSError:
+                continue
+            try:
+                self._stale_control_socket(sock, info, unlink=True)
+            except (RegistryError, OSError):
+                continue
+
     def refresh(self):
         """異常終了をRUNNINGのまま返さない。予約/データは復旧照合まで保留する。"""
         with self.registry.transaction(read_only=True) as connection:
@@ -1046,3 +1219,4 @@ class RuntimeControl:
                         continue
                     connection.execute("UPDATE instances SET state='RECOVERY_REQUIRED' WHERE id=? AND state='RUNNING' AND run_id=?",
                                        (row["id"], row["run_id"]))
+        self.reap_control_sockets()

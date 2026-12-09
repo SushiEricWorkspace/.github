@@ -369,7 +369,6 @@ class PostgresqlMediaRestore:
                     c.execute("UPDATE runtime_operations SET status='COMPLETED',response=? WHERE id=? AND fingerprint=?",
                               (json.dumps(result), operation, fingerprint))
                     c.execute("DELETE FROM reservations WHERE operation=?", (operation,))
-                return result
             finally:
                 lock.release()
         except BaseException:
@@ -379,3 +378,9 @@ class PostgresqlMediaRestore:
                 if all(current[k] == row[k] for k in ("lease", "epoch")) and current["generation"] in (row["generation"], payload["generationId"]):
                     c.execute("UPDATE instances SET state='RECOVERY_REQUIRED',pending=MAX(pending,1) WHERE id=?", (row["id"],))
             raise
+        if recovering:
+            try:
+                registry.runtime.reap_control_sockets()
+            except Exception:
+                pass
+        return result
