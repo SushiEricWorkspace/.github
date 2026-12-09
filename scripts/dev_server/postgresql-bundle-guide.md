@@ -7,7 +7,7 @@
 ## 基準と再利用
 
 - .github: feature/issue-64、後続pin更新の基準main `5676cfe211e82151db4d550e8a8113b766a12f7d`。fetch後の祖先関係を確認し、ff-onlyで更新した。developはない。
-- Mod: `46501f7628d001afe6a052bf77b8e788a99f1a2e`（#646/#647）。正式入力正本のSHA-256は `1e0c4b3de0928c419baed0a378983b11f58e977cff505d6c77bc28bcbe15d560`。
+- Mod: `975609a345912ea1e8c09d2decfe05761087bdab`（#650）。正式入力正本のSHA-256は `1e0c4b3de0928c419baed0a378983b11f58e977cff505d6c77bc28bcbe15d560`。
 - DataModel/Host: 0.5.0、`e519fa64e062302e44813175c261852b0aaae55a`。
 - Core: 0.3.0、`9cbb7aaba545722d01fd5adae8d8eb2a50fa5f65`。
 
